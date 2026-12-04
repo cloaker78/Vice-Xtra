@@ -36,7 +36,8 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 from . import active_window
-from .config import Config
+from . import pipewire
+from .config import CONFIG_DIR, Config
 from .media import get_duration as _get_duration
 from .media import probe_media_detailed
 from .runtime import host_argv, in_vice_flatpak, recover_wayland_display, resolve_path
@@ -58,19 +59,41 @@ def _is_x11() -> bool:
 # What gpu-screen-recorder prints when asked for a window on a Wayland
 # session (src/recorder/capture_setup.c).
 GSR_WINDOW_CAPTURE_WAYLAND_ERROR = "window capture only works in a pure X11 session"
+GSR_PORTAL_CANCELED_ERROR = "desktop portal capture was canceled"
 
 
 def gsr_window_capture_supported() -> bool:
-    """Whether gpu-screen-recorder can pin capture to a window here.
+    """Whether gpu-screen-recorder can pin capture to an X11 window id directly.
 
-    GSR treats an XWayland server as Wayland and refuses every window target
-    on it, so Game Capture only works in a pure X11 session (#261, #274).
-    Only the session's own variables count: a leftover wayland socket on an
-    X11 desktop must not switch the feature off, and a session this misses is
-    caught by the first refused pin instead."""
+    GSR treats an XWayland server as Wayland and refuses `-w <x11_window_id>`
+    on it, so pure X11 window-id capture only works in an X11 session (#261, #274).
+    On Wayland sessions, use :func:`gsr_wayland_game_capture_supported` instead
+    which enables native Wayland ``-w region`` / fullscreen monitor pinning and
+    ``-w portal`` isolated window capture."""
     if os.environ.get("WAYLAND_DISPLAY"):
         return False
     return os.environ.get("XDG_SESSION_TYPE", "").lower() != "wayland"
+
+
+def gsr_wayland_game_capture_supported(wayland_mode: str = "portal") -> bool:
+    """Whether Wayland Game Capture can run on this session.
+
+    - ``portal``: captures a single isolated window through ``xdg-desktop-portal``
+      (``-w portal -restore-portal-session yes``), hiding Vice, Discord, panels,
+      and overlapping windows via a KWin/PipeWire DMABUF stream.
+    - ``region``: pins fullscreen games to their monitor (``-w DP-1``) and
+      windowed games to ``-w WxH+X+Y`` via kdotool (KDE Plasma 6),
+      hyprctl (Hyprland), or swaymsg (Sway) with zero popups (KMS screen crop).
+    """
+    is_wl = bool(os.environ.get("WAYLAND_DISPLAY")) or (
+        os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+    )
+    if not is_wl:
+        return False
+    mode = (wayland_mode or "portal").strip().lower()
+    if mode == "portal":
+        return True
+    return active_window.supports_wayland_window_rect()
 
 
 def _is_nvidia() -> bool:
@@ -570,9 +593,67 @@ def _with_mic_and_mix(rc, tracks: list[str]) -> tuple[list[str], bool]:
     return tracks, mixed
 
 
+# Active PipeWire virtual sink mapping set by ViceDaemon when layered virtual
+# sinks are running (e.g. {"game": "vice_layer_game", "voice": "vice_layer_voice"}).
+_active_virtual_sinks: dict[str, str] = {}
+
+
+def set_active_virtual_sinks(sinks: dict[str, str]) -> None:
+    """Register active PipeWire virtual layer sinks used by _gsr_audio_args."""
+    global _active_virtual_sinks
+    _active_virtual_sinks = dict(sinks or {})
+
+
+def get_active_virtual_sinks() -> dict[str, str]:
+    return dict(_active_virtual_sinks)
+
+
+def _layered_tracks(rc, virtual_sinks: Optional[dict[str, str]] = None) -> list[dict]:
+    """Resolved layered tracks when recording.audio_layering_enabled is True."""
+    if not getattr(rc, "audio_layering_enabled", False):
+        return []
+    layers = getattr(rc, "audio_layers", None) or pipewire.default_audio_layers()
+    vsinks = _active_virtual_sinks if virtual_sinks is None else virtual_sinks
+    return pipewire.resolve_layered_tracks(
+        layers,
+        capture_audio=_captures_desktop_audio(rc),
+        capture_microphone=_captures_microphone(rc),
+        mic_source=_gsr_mic_source(rc),
+        mix_first=bool(getattr(rc, "audio_tracks_mix_first", False)),
+        exclude_clip_sounds=bool(getattr(rc, "exclude_clip_sounds", True)),
+        virtual_sinks=vsinks,
+    )
+
+
+def _friendly_track_title(spec: str, *, is_mix: bool = False) -> str:
+    """Human-readable FFmpeg stream title for a classic audio_tracks source spec."""
+    if is_mix:
+        return "Combined Mix"
+    s = (spec or "").strip()
+    if s == "default_output":
+        return "Game / Desktop"
+    if s == "default_input":
+        return "Microphone"
+    if s.startswith("app:"):
+        return s[4:] or "Application"
+    if s.startswith("app-inverse:"):
+        return f"Game (no {s[12:]})"
+    if s.startswith("device:"):
+        dev = s[7:]
+        if dev.startswith(pipewire.VICE_SINK_PREFIX):
+            lid = dev[len(pipewire.VICE_SINK_PREFIX):].removesuffix(".monitor")
+            return pipewire.LAYER_META.get(lid, {}).get("name", lid.title())
+        return "Desktop Audio" if dev.endswith(".monitor") else "Microphone"
+    return s or "Audio"
+
+
 def _separate_track_layout(rc) -> tuple[list[str], bool]:
-    """What _gsr_audio_args writes for separate audio_tracks, or ([], False)
-    when the clip is recorded with a mixed track."""
+    """What _gsr_audio_args writes for separate audio_tracks or audio_layers,
+    or ([], False) when the clip is recorded with a single mixed track."""
+    layered = _layered_tracks(rc)
+    if layered:
+        mixed = bool(layered[0].get("is_mix"))
+        return [t["gsr_spec"] for t in layered], mixed
     tracks = [
         str(t).strip()
         for t in (getattr(rc, "audio_tracks", None) or [])
@@ -584,13 +665,20 @@ def _separate_track_layout(rc) -> tuple[list[str], bool]:
 
 
 def _gsr_audio_args(rc, *, split_for_volume: bool = True) -> list[str]:
-    """GSR audio flags: one -a per configured track, or one mixed input.
+    """GSR audio flags: one -a per configured track/layer, or one mixed input.
 
     gpu-screen-recorder records each -a flag as its own audio track;
     sources joined with "|" inside one flag are mixed together.
     split_for_volume=False keeps a single mixed track even when the volume
     sliders are active (session recordings get no save-time mix pass).
     """
+    layered = _layered_tracks(rc)
+    if layered:
+        args: list[str] = []
+        for track in layered:
+            args += ["-a", track["gsr_spec"]]
+        return args
+
     tracks = [
         str(t).strip()
         for t in (getattr(rc, "audio_tracks", None) or [])
@@ -619,7 +707,7 @@ def _gsr_audio_args(rc, *, split_for_volume: bool = True) -> list[str]:
         tracks = kept
     if tracks:
         tracks, _ = _with_mic_and_mix(rc, tracks)
-        args: list[str] = []
+        args = []
         for track in tracks:
             args += ["-a", track]
         return args
@@ -818,6 +906,26 @@ def _display_options(backend: str) -> list[dict]:
                 or "invalid option" in lowered
             ):
                 continue
+        # KDE Plasma 6 Wayland fallback (e.g. CachyOS KDE) when GSR monitor
+        # probe returns empty before KMS/portal init.
+        if _has("kscreen-doctor"):
+            from .active_window import parse_kscreen_monitors
+            code, out = _run_command_capture(["kscreen-doctor", "-j"], timeout=2.0)
+            if code == 0 and out:
+                monitors = parse_kscreen_monitors(out)
+                if monitors:
+                    return [
+                        {
+                            "id": m["name"],
+                            "label": f"{m['name']} ({m['width']}x{m['height']})",
+                            "width": m["width"],
+                            "height": m["height"],
+                            "x": m["x"],
+                            "y": m["y"],
+                            "primary": m["primary"],
+                        }
+                        for m in monitors
+                    ]
         return []
 
     if backend == "wf-recorder":
@@ -908,23 +1016,31 @@ def list_gsr_audio_sources() -> dict:
     warning = None
     prefix = _gsr_prefix()
     if prefix is None:
-        return {"sources": sources, "warning": "gpu-screen-recorder is not installed."}
+        warning = "gpu-screen-recorder is not installed."
+    else:
+        code, out = _run_command_capture([*prefix, "--list-audio-devices"], timeout=3.0)
+        if code == 0:
+            sources.extend(_parse_gsr_audio_lines(out, "device"))
+        elif out:
+            warning = out.splitlines()[-1].strip()
 
-    code, out = _run_command_capture([*prefix, "--list-audio-devices"], timeout=3.0)
-    if code == 0:
-        sources.extend(_parse_gsr_audio_lines(out, "device"))
-    elif out:
-        warning = out.splitlines()[-1].strip()
+        code, out = _run_command_capture([*prefix, "--list-application-audio"], timeout=3.0)
+        if code == 0:
+            apps = _parse_gsr_audio_lines(out, "app")
+            sources.extend(apps)
+            for app in apps:
+                name = app["id"].split(":", 1)[1]
+                sources.append({"id": f"app-inverse:{name}", "label": f"All except: {name}", "kind": "app"})
+        elif out and not warning:
+            warning = out.splitlines()[-1].strip()
 
-    code, out = _run_command_capture([*prefix, "--list-application-audio"], timeout=3.0)
-    if code == 0:
-        apps = _parse_gsr_audio_lines(out, "app")
-        sources.extend(apps)
-        for app in apps:
-            name = app["id"].split(":", 1)[1]
-            sources.append({"id": f"app-inverse:{name}", "label": f"All except: {name}", "kind": "app"})
-    elif out and not warning:
-        warning = out.splitlines()[-1].strip()
+    # Enrich with native PipeWire/PulseAudio sources (important on CachyOS when
+    # PipeWire apps aren't yet returned by GSR or before GSR is installed).
+    try:
+        pw_sources = pipewire.list_pipewire_gsr_sources()
+        sources.extend(pw_sources)
+    except Exception as exc:
+        log.debug("PipeWire audio source enrichment failed: %s", exc)
 
     deduped: list[dict] = []
     seen: set[str] = set()
@@ -961,24 +1077,42 @@ def _gsr_capture_target(rc, override: Optional[str] = None) -> str:
 
 
 def _gsr_capture_args(
-    rc, extra: list[str], override: Optional[str] = None, window_override: Optional[str] = None
+    rc,
+    extra: list[str],
+    override: Optional[str] = None,
+    window_override: Optional[str] = None,
+    *,
+    region_override: Optional[tuple[int, int, int, int]] = None,
+    game_monitor_override: Optional[str] = None,
+    portal_capture: bool = False,
+    manual_window_capture: bool = False,
 ) -> list[str]:
-    """`-w` (and `-s` when needed) flags for gpu-screen-recorder when
-    recording.window_capture is on, else the configured/auto monitor target.
-
-    `window_override` is a specific window id the daemon has pinned capture
-    to, set only once it has confirmed (via games.json matching) that a
-    recognized game is focused, see Daemon._window_capture_loop. This is
-    deliberately not GSR's own `-w focused` mode, which tracks whichever
-    window currently has input focus and would jump to Discord/a browser/etc.
-    the moment you alt-tab away from the game. Pinning by id needs a pure X11
-    session: GSR refuses window capture on XWayland too, see
-    gsr_window_capture_supported. Falls back to full-display capture when no
-    game is pinned yet or geometry can't be resolved.
-    """
+    """`-w` (and `-s` / `-region` / portal token when needed) flags for
+    gpu-screen-recorder when recording.window_capture or a manual capture target
+    is active, else the configured/auto monitor target."""
     if _gsr_has_any_flag(extra, "-w"):
         return []
-    if getattr(rc, "window_capture", False) and window_override:
+    if portal_capture:
+        token_path = CONFIG_DIR / "portal_session.token"
+        try:
+            token_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        args = ["-w", "portal"]
+        if not _gsr_has_any_flag(extra, "-restore-portal-session"):
+            args += ["-restore-portal-session", "yes"]
+        if not _gsr_has_any_flag(extra, "-portal-session-token-filepath"):
+            args += ["-portal-session-token-filepath", str(token_path)]
+        return args
+    if game_monitor_override:
+        return ["-w", game_monitor_override]
+    if region_override:
+        rx, ry, rw, rh = region_override
+        if rw >= 2 and rh >= 2:
+            if not _gsr_has_any_flag(extra, "-region"):
+                return ["-w", f"{rw}x{rh}+{max(0, rx)}+{max(0, ry)}"]
+            return ["-w", "region"]
+    if (getattr(rc, "window_capture", False) or manual_window_capture) and window_override:
         geometry = active_window.get_window_geometry(window_override)
         if geometry:
             args = ["-w", window_override]
@@ -1140,13 +1274,32 @@ def _mic_mono(rc) -> bool:
     return bool(getattr(rc, "microphone_mono", False)) and _captures_microphone(rc)
 
 
+def _mic_filter_chain(rc) -> str:
+    """FFmpeg audio filter chain for the microphone (mono, highpass, noise gate, normalize).
+
+    Returns a trailing-comma prefix ready to prepend before ``volume=`` or ``""``.
+    """
+    filters: list[str] = []
+    if _mic_mono(rc):
+        filters.append(_MIC_MONO_PAN)
+    if bool(getattr(rc, "mic_highpass", False)):
+        filters.append("highpass=f=80")
+    if bool(getattr(rc, "mic_noise_gate", False)):
+        thresh_db = float(getattr(rc, "mic_noise_gate_threshold_db", -40.0))
+        thresh_lin = max(0.0001, min(0.9, 10.0 ** (thresh_db / 20.0)))
+        filters.append(f"agate=threshold={thresh_lin:.5f}:ratio=4:attack=10:release=180")
+    if bool(getattr(rc, "mic_normalize", False)):
+        filters.append("dynaudnorm=f=150:g=15")
+    return (",".join(filters) + ",") if filters else ""
+
+
 def _save_audio_pass_wanted(rc) -> bool:
     """Whether clips need a save-time audio pass. Off at the defaults so the
     recording pipeline stays byte-identical for everyone who never touches
-    the sliders. Separate audio_tracks keep full control instead."""
-    if getattr(rc, "audio_tracks", None):
+    the sliders. Separate audio_tracks / audio_layers keep full control instead."""
+    if getattr(rc, "audio_layering_enabled", False) or getattr(rc, "audio_tracks", None):
         return False
-    if _mic_mono(rc):
+    if _mic_mono(rc) or _mic_filter_chain(rc):
         return True
     return abs(_desktop_volume(rc) - 1.0) > 0.01 or abs(_mic_volume(rc) - 1.0) > 0.01
 
@@ -1727,6 +1880,11 @@ class Recorder(ABC):
         # focused (see games.json matching). Applied at start(), so the
         # daemon restarts the recorder after changing it.
         self.window_override: Optional[str] = None
+        # Wayland Game Capture targets set by the daemon when window_capture is on.
+        self.region_override: Optional[tuple[int, int, int, int]] = None
+        self.game_monitor_override: Optional[str] = None
+        self.portal_capture: bool = False
+        self.manual_window_capture: bool = False
         # Session recording state (shared across all backends)
         self._session_active = False
         self._session_proc: Optional[asyncio.subprocess.Process] = None
@@ -1887,6 +2045,7 @@ class Recorder(ABC):
             log.error("Session file not found after stop: %s (%s)", path, detail)
             return None
 
+        await _apply_track_volumes(path, self.cfg.recording)
         if self.cfg.recording.apply_watermark:
             await _apply_watermark(path)
         log.info("Session clip saved: %s", path)
@@ -1901,7 +2060,13 @@ class Recorder(ABC):
         if _is_wayland():
             # Prefer gpu-screen-recorder on Wayland (especially smoother on NVIDIA).
             if gsr_source() is not None:
-                return self._gsr_session_cmd(out_path, rc, self.display_override, self.window_override)
+                return self._gsr_session_cmd(
+                    out_path, rc, self.display_override, self.window_override,
+                    region_override=self.region_override,
+                    game_monitor_override=self.game_monitor_override,
+                    portal_capture=self.portal_capture,
+                    manual_window_capture=self.manual_window_capture,
+                )
 
             # Fallback: wf-recorder direct-to-file on Wayland.
             if _has("wf-recorder"):
@@ -1931,12 +2096,26 @@ class Recorder(ABC):
 
     @staticmethod
     def _gsr_session_cmd(
-        out_path: Path, rc, override: Optional[str] = None, window_override: Optional[str] = None
+        out_path: Path,
+        rc,
+        override: Optional[str] = None,
+        window_override: Optional[str] = None,
+        *,
+        region_override: Optional[tuple[int, int, int, int]] = None,
+        game_monitor_override: Optional[str] = None,
+        portal_capture: bool = False,
+        manual_window_capture: bool = False,
     ) -> list[str]:
         extra = _gsr_sanitize_args(_extra_gsr_args(rc.gsr_args), {"-o", "-r"})
         cmd = _gsr_prefix() or ["gpu-screen-recorder"]
 
-        cmd += _gsr_capture_args(rc, extra, override, window_override)
+        cmd += _gsr_capture_args(
+            rc, extra, override, window_override,
+            region_override=region_override,
+            game_monitor_override=game_monitor_override,
+            portal_capture=portal_capture,
+            manual_window_capture=manual_window_capture,
+        )
         if not _gsr_has_any_flag(extra, "-f"):
             cmd += ["-f", str(rc.fps)]
         cmd += _gsr_resolution_args(rc, extra)
@@ -2428,12 +2607,13 @@ _MIC_MONO_PAN = "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1"
 
 
 def _volume_mix_cmd(
-    path: Path, tmp: Path, streams: int, dv: float, mv: float, mic_mono: bool = False
+    path: Path, tmp: Path, streams: int, dv: float, mv: float, mic_mono: bool = False,
+    mic_filters: str = "",
 ) -> list[str]:
     ext = path.suffix.lstrip(".") or "mp4"
     audio_codec = ["-c:a", "libopus", "-b:a", "128k"] if ext == "mkv" else ["-c:a", "aac", "-b:a", "160k"]
     faststart = ["-movflags", "+faststart"] if ext == "mp4" else []
-    mono = f"{_MIC_MONO_PAN}," if mic_mono else ""
+    mono = mic_filters if mic_filters else (f"{_MIC_MONO_PAN}," if mic_mono else "")
     if streams >= 2:
         filter_graph = (
             f"[0:a:0]volume={dv}[a0];[0:a:1]{mono}volume={mv}[a1];"
@@ -2454,17 +2634,19 @@ def _volume_mix_cmd(
 
 
 async def _apply_volume_mix(path: Path, rc) -> None:
-    """Balance desktop vs mic loudness and downmix the mic in-place. Video is
+    """Balance desktop vs mic loudness and apply mic filters in-place. Video is
     stream-copied, only audio re-encodes. Any failure leaves the clip
     untouched."""
     if not _save_audio_pass_wanted(rc):
         return
-    if [t for t in (getattr(rc, "audio_tracks", None) or []) if str(t).strip()]:
-        # User-defined tracks are never split for volume, and the mix graph
-        # below only handles the first two, so leave them alone.
+    if getattr(rc, "audio_layering_enabled", False) or [
+        t for t in (getattr(rc, "audio_tracks", None) or []) if str(t).strip()
+    ]:
+        # User-defined tracks/layers are handled by _apply_track_volumes.
         return
     dv, mv = _desktop_volume(rc), _mic_volume(rc)
     mic_mono = _mic_mono(rc)
+    mic_filters = _mic_filter_chain(rc)
     streams = await _count_audio_streams(path)
     if streams == 0:
         return
@@ -2474,15 +2656,16 @@ async def _apply_volume_mix(path: Path, rc) -> None:
             # change took effect); can't touch the mic on its own.
             log.debug("Skipping audio pass: single mixed audio track in %s", path.name)
             return
-        # A lone desktop track must not be downmixed as if it were the mic.
+        # A lone desktop track must not be filtered as if it were the mic.
         if _captures_desktop_audio(rc):
             mic_mono = False
+            mic_filters = ""
         else:
             dv = mv
 
     ext = path.suffix.lstrip(".") or "mp4"
     tmp = path.with_suffix(f".mix.{ext}")
-    cmd = _volume_mix_cmd(path, tmp, streams, dv, mv, mic_mono)
+    cmd = _volume_mix_cmd(path, tmp, streams, dv, mv, mic_mono, mic_filters=mic_filters)
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -2503,6 +2686,9 @@ async def _apply_volume_mix(path: Path, rc) -> None:
 
 def _track_volumes(rc, layout: list[str], mixed: bool) -> list[float]:
     """Gain for each separate track in *layout*, 1.0 for the combined one."""
+    layered = _layered_tracks(rc)
+    if layered and len(layered) == len(layout):
+        return [float(t["volume"]) for t in layered]
     listed = {str(t).strip() for t in (getattr(rc, "audio_tracks", None) or [])}
     volumes = getattr(rc, "audio_track_volumes", None) or {}
     out: list[float] = []
@@ -2518,6 +2704,42 @@ def _track_volumes(rc, layout: list[str], mixed: bool) -> list[float]:
             except (TypeError, ValueError):
                 out.append(1.0)
     return out
+
+
+def _track_titles(rc, layout: list[str], mixed: bool) -> list[str]:
+    """Human-readable stream titles written as FFmpeg metadata per audio track."""
+    layered = _layered_tracks(rc)
+    if layered and len(layered) == len(layout):
+        return [str(t["title"]) for t in layered]
+    return [
+        _friendly_track_title(spec, is_mix=(mixed and i == 0))
+        for i, spec in enumerate(layout)
+    ]
+
+
+def _track_mix_members(rc, layout: list[str], mixed: bool) -> Optional[set[int]]:
+    """Indices included in the combined Track 0 mix when rebuilding it, or None for default rules."""
+    if not mixed:
+        return None
+    layered = _layered_tracks(rc)
+    if layered and len(layered) == len(layout):
+        return {
+            i for i in range(1, len(layered))
+            if layered[i].get("include_in_mix", True)
+        }
+    return None
+
+
+def _track_mic_indices(rc, layout: list[str], mixed: bool) -> set[int]:
+    """Indices in *layout* corresponding to the microphone track."""
+    layered = _layered_tracks(rc)
+    if layered and len(layered) == len(layout):
+        return {i for i, t in enumerate(layered) if t.get("is_mic")}
+    mic_src = _gsr_mic_source(rc)
+    return {
+        i for i, spec in enumerate(layout)
+        if not (mixed and i == 0) and (spec == mic_src or _classify_gsr_source(spec) == "input")
+    }
 
 
 async def _audio_stream_codecs(path: Path) -> list[tuple[str, int]]:
@@ -2552,34 +2774,49 @@ _AUDIO_ENCODERS = {"opus": "libopus", "aac": "aac", "mp3": "libmp3lame", "flac":
 def _track_volume_cmd(
     path: Path, tmp: Path, layout: list[str], mixed: bool,
     volumes: list[float], codecs: list[tuple[str, int]],
+    *,
+    titles: Optional[list[str]] = None,
+    mic_indices: Optional[set[int]] = None,
+    mic_filters: str = "",
+    explicit_mix_members: Optional[set[int]] = None,
 ) -> list[str]:
-    """Re-level the separate tracks in place of the originals and, when the
-    first track is the combined one, rebuild it from the re-levelled tracks
-    so what players and Discord play is balanced too (#251). Video and any
-    untouched track are stream-copied."""
-    changed = [abs(v - 1.0) > 0.01 and not (mixed and i == 0)
-               for i, v in enumerate(volumes)]
+    """Re-level the separate tracks in place of the originals, apply optional
+    mic filters and human-readable track titles, and rebuild Track 0 (Mix) when
+    any contributing track changed (#251). Video and untouched tracks are
+    stream-copied."""
+    mic_indices = mic_indices or set()
+    changed = [
+        (abs(v - 1.0) > 0.01 or (i in mic_indices and bool(mic_filters)))
+        and not (mixed and i == 0)
+        for i, v in enumerate(volumes)
+    ]
     members: set[int] = set()
     if mixed and any(changed):
-        # The combined track leaves out app-only tracks when a monitor is
-        # recorded, because the monitor already carries that audio. Same rule
-        # GSR's combined track was built with.
-        parts = [p for t in layout[1:] for p in t.split("|") if p]
-        has_monitor = any(_classify_gsr_source(p) == "monitor" for p in parts)
-        members = {
-            i for i in range(1, len(layout))
-            if not (has_monitor and all(
-                _classify_gsr_source(p) == "app" for p in layout[i].split("|") if p))
-        }
+        if explicit_mix_members is not None:
+            members = set(explicit_mix_members)
+        else:
+            # The combined track leaves out app-only tracks when a monitor is
+            # recorded, because the monitor already carries that audio. Same rule
+            # GSR's combined track was built with.
+            parts = [p for t in layout[1:] for p in t.split("|") if p]
+            has_monitor = any(_classify_gsr_source(p) == "monitor" for p in parts)
+            members = {
+                i for i in range(1, len(layout))
+                if not (has_monitor and all(
+                    _classify_gsr_source(p) == "app" for p in layout[i].split("|") if p))
+            }
         if not any(changed[i] for i in members):
             members = set()
     graph: list[str] = []
     labels: dict[int, str] = {}
     for i, volume in enumerate(volumes):
         stereo = f"[0:a:{i}]aformat=channel_layouts=stereo"
+        extra = mic_filters if (i in mic_indices and mic_filters) else ""
+        vol_expr = f"volume={volume:g}" if abs(volume - 1.0) > 0.01 else ""
+        chain = ",".join(part for part in (extra.rstrip(","), vol_expr) if part)
         if changed[i]:
             outs = f"asplit=2[v{i}][m{i}]" if i in members else ""
-            graph.append(f"{stereo},volume={volume:g}" + (f",{outs}" if outs else f"[v{i}]"))
+            graph.append(f"{stereo},{chain}" + (f",{outs}" if outs else f"[v{i}]"))
             labels[i] = f"v{i}"
         elif i in members:
             graph.append(f"{stereo}[m{i}]")
@@ -2587,8 +2824,10 @@ def _track_volume_cmd(
         inputs = "".join(f"[m{i}]" for i in sorted(members))
         graph.append(f"{inputs}amix=inputs={len(members)}:normalize=0[mix]")
         labels[0] = "mix"
-    args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(path),
-            "-filter_complex", ";".join(graph), "-map", "0:v"]
+    args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(path)]
+    if graph:
+        args += ["-filter_complex", ";".join(graph)]
+    args += ["-map", "0:v"]
     for i in range(len(layout)):
         args += ["-map", f"[{labels[i]}]" if i in labels else f"0:a:{i}"]
     args += ["-c:v", "copy"]
@@ -2600,30 +2839,50 @@ def _track_volume_cmd(
         args += [f"-c:a:{i}", _AUDIO_ENCODERS.get(name, "aac")]
         if rate:
             args += [f"-b:a:{i}", str(rate)]
+    if titles and len(titles) == len(layout):
+        for i, title in enumerate(titles):
+            if title:
+                args += [
+                    f"-metadata:s:a:{i}", f"title={title}",
+                    f"-metadata:s:a:{i}", f"handler_name={title}",
+                ]
     if path.suffix.lower() == ".mp4":
         args += ["-movflags", "+faststart"]
     return args + ["-y", str(tmp)]
 
 
 async def _apply_track_volumes(path: Path, rc) -> None:
-    """Apply the per-track volumes from Settings to a clip with separate
-    audio tracks, in place. Nothing runs at the defaults, and any failure,
-    or a clip whose tracks no longer match the settings, keeps the clip as
-    recorded."""
+    """Apply per-track volumes, mic filters, and human-readable track titles to
+    a clip with separate audio tracks, in place. Nothing runs when classic
+    audio_tracks are all at defaults (preserving byte-identical clips), while
+    layered mode always stamps clean stream titles so the Editor & Viewer show
+    Game Audio / Discord / Microphone instead of Track 1 / Track 2."""
     layout, mixed = _separate_track_layout(rc)
     if not layout:
         return
+    layered_on = bool(getattr(rc, "audio_layering_enabled", False))
     volumes = _track_volumes(rc, layout, mixed)
-    if all(abs(v - 1.0) <= 0.01 for v in volumes):
+    mic_indices = _track_mic_indices(rc, layout, mixed)
+    mic_filters = _mic_filter_chain(rc) if mic_indices else ""
+    needs_dsp = any(abs(v - 1.0) > 0.01 for v in volumes) or bool(mic_filters)
+    if not needs_dsp and not layered_on:
         return
     codecs = await _audio_stream_codecs(path)
     if len(codecs) != len(layout):
         log.info("Not applying track volumes to %s: it has %d audio tracks, "
                  "the settings describe %d", path.name, len(codecs), len(layout))
         return
+    titles = _track_titles(rc, layout, mixed) if layered_on else None
+    explicit_members = _track_mix_members(rc, layout, mixed)
     ext = path.suffix.lstrip(".") or "mp4"
     tmp = path.with_suffix(f".levels.{ext}")
-    cmd = _track_volume_cmd(path, tmp, layout, mixed, volumes, codecs)
+    cmd = _track_volume_cmd(
+        path, tmp, layout, mixed, volumes, codecs,
+        titles=titles,
+        mic_indices=mic_indices,
+        mic_filters=mic_filters,
+        explicit_mix_members=explicit_members,
+    )
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -2673,6 +2932,9 @@ class GSRRecorder(Recorder):
         # pick one. Still GPU encoding, so it is worth telling the user apart
         # from the CPU fallback (#156).
         self.codec_fallback = False
+        # Negotiated PipeWire stream resolution (e.g. "2560x1375") when
+        # capturing an isolated Wayland window via `-w portal`.
+        self.portal_negotiated_size: Optional[str] = None
 
     @property
     def name(self) -> str:
@@ -2687,7 +2949,13 @@ class GSRRecorder(Recorder):
         cmd = _gsr_prefix() or ["gpu-screen-recorder"]
 
         # Allow manual overrides through recording.gsr_args.
-        cmd += _gsr_capture_args(rc, extra, self.display_override, self.window_override)
+        cmd += _gsr_capture_args(
+            rc, extra, self.display_override, self.window_override,
+            region_override=self.region_override,
+            game_monitor_override=self.game_monitor_override,
+            portal_capture=self.portal_capture,
+            manual_window_capture=self.manual_window_capture,
+        )
 
         if not _gsr_has_any_flag(extra, "-f"):
             cmd += ["-f", str(rc.fps)]
@@ -2732,7 +3000,93 @@ class GSRRecorder(Recorder):
         cmd = self._build_cmd(cpu_encoder, avoid_codec)
         log.info("Starting GSR: %s", " ".join(cmd))
         self._stderr_tail.clear()
+        self.portal_negotiated_size = None
         self._proc = await _spawn_capture(cmd, asyncio.subprocess.PIPE)
+
+        # In Wayland Portal mode (`-w portal`), KDE/GNOME shows a native
+        # Screen Sharing window picker dialog while GSR stays alive waiting
+        # for the user to click Share (or Cancel). A fixed 1s sleep would
+        # falsely report success before the user picked a window, and miss a
+        # Cancel click 2s later! Instead, wait for PipeWire negotiation to
+        # finish (instant ~0.3s with restore_token, or up to 90s while the
+        # user chooses a window) or for GSR to exit with an error/cancel.
+        if self.portal_capture and self._proc.stderr is not None:
+            portal_timeout = 90.0
+            deadline = time.monotonic() + portal_timeout
+            collected: list[str] = []
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _signal_group(self._proc, signal.SIGKILL)
+                    try:
+                        await self._proc.wait()
+                    except Exception:
+                        pass
+                    _unregister_capture(self._proc.pid)
+                    self._proc = None
+                    return "Timed out waiting for Wayland window selection"
+                try:
+                    raw_line = await asyncio.wait_for(
+                        self._proc.stderr.readline(), timeout=remaining
+                    )
+                except asyncio.TimeoutError:
+                    _signal_group(self._proc, signal.SIGKILL)
+                    try:
+                        await self._proc.wait()
+                    except Exception:
+                        pass
+                    _unregister_capture(self._proc.pid)
+                    self._proc = None
+                    return "Timed out waiting for Wayland window selection"
+                if not raw_line:
+                    # EOF: GSR exited before negotiation finished (canceled or error).
+                    await self._proc.wait()
+                    detail = _summarize_process_error(
+                        "gpu-screen-recorder",
+                        self._proc.returncode,
+                        "\n".join(collected),
+                    )
+                    _signal_group(self._proc, signal.SIGKILL)
+                    _unregister_capture(self._proc.pid)
+                    self._proc = None
+                    return detail
+                text = raw_line.decode(errors="replace").rstrip()
+                if not text:
+                    continue
+                collected.append(text)
+                self._stderr_tail.append(text)
+                lowered = text.lower()
+                if any(w in lowered for w in ("error", "failed", "not found", "unable", "invalid", "canceled")):
+                    log.warning("gsr: %s", text)
+                elif self._stderr_info_budget > 0:
+                    self._stderr_info_budget -= 1
+                    log.info("gsr: %s", text)
+                size_m = re.search(r"\bSize:\s*(\d+x\d+)\b", text)
+                if size_m:
+                    self.portal_negotiated_size = size_m.group(1)
+                if (
+                    "pipewire negotiation finished" in lowered
+                    or ("using " in lowered and "encoder" in lowered)
+                ):
+                    # Give GSR a brief 0.35s check in case NVENC fails right
+                    # after PipeWire negotiation finishes.
+                    try:
+                        await asyncio.wait_for(self._proc.wait(), timeout=0.35)
+                    except asyncio.TimeoutError:
+                        return None
+                    rest = await _read_stream_text(self._proc.stderr)
+                    if rest:
+                        collected.append(rest)
+                    detail = _summarize_process_error(
+                        "gpu-screen-recorder",
+                        self._proc.returncode,
+                        "\n".join(collected),
+                    )
+                    _signal_group(self._proc, signal.SIGKILL)
+                    _unregister_capture(self._proc.pid)
+                    self._proc = None
+                    return detail
+
         try:
             await asyncio.wait_for(self._proc.wait(), timeout=1.0)
         except asyncio.TimeoutError:

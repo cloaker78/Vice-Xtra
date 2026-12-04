@@ -1,7 +1,9 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 
 import {api} from '../lib/api';
-import type {KeyOverlayState} from '../lib/types';
+import {copyToClipboard} from '../lib/clipboard';
+import type {KeyOverlayState, WebcamDevice} from '../lib/types';
+import {AudioTray} from '../components/AudioTray';
 import {formatLengthLong} from '../lib/format';
 import {availableLocales, currentLocale, setLocale, t, tNode} from '../lib/i18n';
 import {LOCALE_LABELS, type LocaleName} from '../locales';
@@ -29,6 +31,7 @@ import {
 import {ACCENTS, ACCENT_NAMES} from '../theme/accents';
 import {useStore} from '../state/store';
 import {Modal} from '../components/Modal';
+import {CaptureSourceModal} from '../components/CaptureSourceModal';
 import {IconCheck, IconClose, IconPlus} from '../components/Icons';
 import {AccentPicker} from '../components/AccentPicker';
 import {useAccentChoice} from '../lib/accentChoice';
@@ -51,6 +54,7 @@ import {
 const SECTIONS = [
   ['recording', 'settings.secRecording'],
   ['audio', 'settings.secAudio'],
+  ['autoclip', 'settings.secAutoClip'],
   ['hotkeys', 'settings.secHotkeys'],
   ['storage', 'settings.secStorage'],
   ['sharing', 'settings.secSharing'],
@@ -69,7 +73,7 @@ interface DisplayInfo {
 }
 
 export function Settings() {
-  const {state, saveConfig, notify} = useStore();
+  const {state, dispatch, saveConfig, notify} = useStore();
   const {choose, chooseCustom, chooseMatugen, seed} = useAccentChoice();
   const matugenColors = state.matugen;
   const [picking, setPicking] = useState(false);
@@ -91,6 +95,13 @@ export function Settings() {
   const [effects, setEffects] = useState<EffectsMode>('auto');
   const [, forceEffectsNote] = useState(0);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [webcams, setWebcams] = useState<WebcamDevice[]>([]);
+  const [cleaningStorage, setCleaningStorage] = useState(false);
+  const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
+
+  useEffect(() => {
+    void api.webcams().then(setWebcams).catch(() => {});
+  }, []);
 
   const bodyRef = useRef<HTMLDivElement>(null);
   const sectionRefs = useRef(new Map<SectionId, HTMLElement>());
@@ -565,6 +576,20 @@ export function Settings() {
           </Row>
 
           <Row
+            label={t('settings.chooseWindow')}
+            help={t('settings.chooseWindowHelp')}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={!windowCaptureBackend}
+              onClick={() => setSourcePickerOpen(true)}>
+              {status.capture_target
+                ? `${t('capturePicker.locked')}: ${status.capture_target.title || status.capture_target.display || ''}`
+                : t('settings.chooseWindowBtn')}
+            </button>
+          </Row>
+
+          <Row
             label={t('settings.windowCapture')}
             note={
               windowCaptureSupported
@@ -585,6 +610,36 @@ export function Settings() {
             />
           </Row>
 
+          {windowCaptureSupported && (draft.windowCapture || status.window_capture_wayland) ? (
+            <>
+              <Row
+                label={t('settings.waylandGameCaptureMode')}
+                help={t('settings.waylandGameCaptureModeHelp')}>
+                <Select
+                  label={t('settings.waylandGameCaptureMode')}
+                  value={draft.waylandGameCaptureMode}
+                  disabled={!draft.windowCapture}
+                  onChange={waylandGameCaptureMode => update({waylandGameCaptureMode})}
+                  options={[
+                    ['region', t('settings.waylandGameCaptureRegion')],
+                    ['portal', t('settings.waylandGameCapturePortal')],
+                  ]}
+                />
+              </Row>
+
+              <Row
+                label={t('settings.gameOnlyPause')}
+                help={t('settings.gameOnlyPauseHelp')}>
+                <Toggle
+                  label={t('settings.gameOnlyPause')}
+                  checked={draft.gameOnlyPause}
+                  disabled={!draft.windowCapture}
+                  onChange={gameOnlyPause => update({gameOnlyPause})}
+                />
+              </Row>
+            </>
+          ) : null}
+
           <Row label={t('settings.display')} note={displayNote(draft, displays)}>
             <Select
               label={t('settings.display')}
@@ -598,6 +653,9 @@ export function Settings() {
 
         {/* ── Audio ─────────────────────────────────────────────── */}
         <Card id="audio" title={t('settings.secAudio')} register={register('audio')}>
+          <div style={{marginBottom: 14}}>
+            <AudioTray compact />
+          </div>
           <Row label={t('settings.captureDesktopAudio')} help={t('settings.captureDesktopAudioHelp')}>
             <Toggle
               label={t('settings.captureDesktopAudio')}
@@ -851,6 +909,118 @@ export function Settings() {
           ) : null}
         </Card>
 
+        {/* ── Auto-Clipping ─────────────────────────────────────── */}
+        <Card id="autoclip" title={t('settings.secAutoClip')} register={register('autoclip')}>
+          <Row label={t('autoclip.enabled')} help={t('autoclip.enabledHelp')}>
+            <Toggle
+              label={t('autoclip.enabled')}
+              checked={draft.autoclipEnabled}
+              onChange={autoclipEnabled => update({autoclipEnabled})}
+            />
+          </Row>
+          {draft.autoclipEnabled ? (
+            <>
+              <Row label={t('autoclip.audioSpike')} help={t('autoclip.audioSpikeHelp')}>
+                <Toggle
+                  label={t('autoclip.audioSpike')}
+                  checked={draft.autoclipAudioSpike}
+                  onChange={autoclipAudioSpike => update({autoclipAudioSpike})}
+                />
+              </Row>
+              {draft.autoclipAudioSpike ? (
+                <Row label={t('autoclip.audioSpikeDb')}>
+                  <Slider
+                    label={t('autoclip.audioSpikeDb')}
+                    value={draft.autoclipAudioSpikeDb}
+                    min={-30}
+                    max={-2}
+                    step={1}
+                    onChange={autoclipAudioSpikeDb => update({autoclipAudioSpikeDb})}
+                    format={v => `${v} dB`}
+                  />
+                </Row>
+              ) : null}
+              <Row label={t('autoclip.gsiEnabled')} help={t('autoclip.gsiHelp')}>
+                <div className="key-pair">
+                  <Toggle
+                    label={t('autoclip.gsiEnabled')}
+                    checked={draft.autoclipGsiEnabled}
+                    onChange={autoclipGsiEnabled => update({autoclipGsiEnabled})}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-quiet btn-sm"
+                    onClick={() => {
+                      void api
+                        .autoclipGsiConfig()
+                        .then(async txt => {
+                          await copyToClipboard(txt);
+                          say(t('autoclip.gsiCopied'));
+                        })
+                        .catch(err => fail(t('autoclip.gsiCopyErr'), err));
+                    }}>
+                    {t('autoclip.copyCs2Config')}
+                  </button>
+                </div>
+              </Row>
+              {draft.autoclipGsiEnabled ? (
+                <>
+                  <Row label={t('autoclip.gsiKills')}>
+                    <Toggle
+                      label={t('autoclip.gsiKills')}
+                      checked={draft.autoclipGsiKills}
+                      onChange={autoclipGsiKills => update({autoclipGsiKills})}
+                    />
+                  </Row>
+                  <Row label={t('autoclip.gsiHeadshots')}>
+                    <Toggle
+                      label={t('autoclip.gsiHeadshots')}
+                      checked={draft.autoclipGsiHeadshots}
+                      onChange={autoclipGsiHeadshots => update({autoclipGsiHeadshots})}
+                    />
+                  </Row>
+                  <Row label={t('autoclip.gsiMultikills')}>
+                    <Toggle
+                      label={t('autoclip.gsiMultikills')}
+                      checked={draft.autoclipGsiMultikills}
+                      onChange={autoclipGsiMultikills => update({autoclipGsiMultikills})}
+                    />
+                  </Row>
+                  <Row label={t('autoclip.gsiRoundWins')}>
+                    <Toggle
+                      label={t('autoclip.gsiRoundWins')}
+                      checked={draft.autoclipGsiRoundWins}
+                      onChange={autoclipGsiRoundWins => update({autoclipGsiRoundWins})}
+                    />
+                  </Row>
+                </>
+              ) : null}
+              <Row label={t('autoclip.clipDuration')}>
+                <Slider
+                  label={t('autoclip.clipDuration')}
+                  value={draft.autoclipDuration}
+                  min={10}
+                  max={120}
+                  step={5}
+                  onChange={autoclipDuration => update({autoclipDuration})}
+                  format={v => `${v}s`}
+                />
+              </Row>
+              <Row label={t('autoclip.cooldown')}>
+                <Slider
+                  label={t('autoclip.cooldown')}
+                  value={draft.autoclipCooldown}
+                  min={5}
+                  max={120}
+                  step={5}
+                  onChange={autoclipCooldown => update({autoclipCooldown})}
+                  format={v => `${v}s`}
+                />
+              </Row>
+            </>
+          ) : null}
+        </Card>
+
         {/* ── Hotkeys ───────────────────────────────────────────── */}
         <Card id="hotkeys" title={t('settings.secHotkeys')} register={register('hotkeys')}>
           <Row
@@ -908,6 +1078,66 @@ export function Settings() {
                       t('settings.errSaveKey'),
                     );
                   }}>
+                  {t('settings.clearKey')}
+                </button>
+              ) : null}
+            </div>
+          </Row>
+
+          <Row label={t('settings.micMuteKey')} help={t('settings.micMuteKeyHelp')}>
+            <div className="key-pair">
+              <KeyCapture
+                value={draft.micMuteKey}
+                onUnsupported={() =>
+                  notify({kind: 'error', title: t('settings.keyUnsupported'), tone: 'error', holdMs: 4000})
+                }
+                onCapture={micMuteKey => update({micMuteKey})}
+              />
+              {draft.micMuteKey ? (
+                <button
+                  type="button"
+                  className="btn btn-quiet btn-sm"
+                  onClick={() => update({micMuteKey: ''})}>
+                  {t('settings.clearKey')}
+                </button>
+              ) : null}
+            </div>
+          </Row>
+
+          <Row label={t('settings.micPttKey')} help={t('settings.micPttKeyHelp')}>
+            <div className="key-pair">
+              <KeyCapture
+                value={draft.micPttKey}
+                onUnsupported={() =>
+                  notify({kind: 'error', title: t('settings.keyUnsupported'), tone: 'error', holdMs: 4000})
+                }
+                onCapture={micPttKey => update({micPttKey})}
+              />
+              {draft.micPttKey ? (
+                <button
+                  type="button"
+                  className="btn btn-quiet btn-sm"
+                  onClick={() => update({micPttKey: ''})}>
+                  {t('settings.clearKey')}
+                </button>
+              ) : null}
+            </div>
+          </Row>
+
+          <Row label={t('settings.bookmarkKey')} help={t('settings.bookmarkKeyHelp')}>
+            <div className="key-pair">
+              <KeyCapture
+                value={draft.bookmarkKey}
+                onUnsupported={() =>
+                  notify({kind: 'error', title: t('settings.keyUnsupported'), tone: 'error', holdMs: 4000})
+                }
+                onCapture={bookmarkKey => update({bookmarkKey})}
+              />
+              {draft.bookmarkKey ? (
+                <button
+                  type="button"
+                  className="btn btn-quiet btn-sm"
+                  onClick={() => update({bookmarkKey: ''})}>
                   {t('settings.clearKey')}
                 </button>
               ) : null}
@@ -1004,6 +1234,66 @@ export function Settings() {
               onChange={clipNameTemplate => update({clipNameTemplate})}
             />
           </Row>
+
+          <Row label={t('storage.autoCleanup')} help={t('storage.autoCleanupHelp')}>
+            <Toggle
+              label={t('storage.autoCleanup')}
+              checked={draft.storageAutoCleanup}
+              onChange={storageAutoCleanup => update({storageAutoCleanup})}
+            />
+          </Row>
+
+          {draft.storageAutoCleanup ? (
+            <>
+              <Row label={t('storage.maxGb')}>
+                <Slider
+                  label={t('storage.maxGb')}
+                  value={draft.storageMaxGb}
+                  min={5}
+                  max={500}
+                  step={5}
+                  onChange={storageMaxGb => update({storageMaxGb})}
+                  format={v => `${v} GB`}
+                />
+              </Row>
+              <Row label={t('storage.maxAgeDays')} help={t('storage.maxAgeDaysHelp')}>
+                <Slider
+                  label={t('storage.maxAgeDays')}
+                  value={draft.storageMaxAgeDays}
+                  min={0}
+                  max={365}
+                  step={5}
+                  onChange={storageMaxAgeDays => update({storageMaxAgeDays})}
+                  format={v => (v === 0 ? t('storage.noAgeLimit') : `${v}d`)}
+                />
+              </Row>
+              <Row label={t('storage.protectFavorites')}>
+                <Toggle
+                  label={t('storage.protectFavorites')}
+                  checked={draft.storageProtectFavorites}
+                  onChange={storageProtectFavorites => update({storageProtectFavorites})}
+                />
+              </Row>
+              <Row label={t('storage.runNow')}>
+                <button
+                  type="button"
+                  className="btn btn-quiet btn-sm"
+                  disabled={cleaningStorage}
+                  onClick={() => {
+                    setCleaningStorage(true);
+                    void api
+                      .runStorageCleanup()
+                      .then(res =>
+                        say(t('storage.cleanupDone', {count: res.deleted?.length ?? 0})),
+                      )
+                      .catch(err => fail(t('storage.cleanupErr'), err))
+                      .finally(() => setCleaningStorage(false));
+                  }}>
+                  {cleaningStorage ? '...' : t('storage.runNowBtn')}
+                </button>
+              </Row>
+            </>
+          ) : null}
         </Card>
 
         {/* ── Sharing ───────────────────────────────────────────── */}
@@ -1052,6 +1342,17 @@ export function Settings() {
                 ['50', t('settings.discordSizeBasic')],
                 ['500', t('settings.discordSizeNitro')],
               ]}
+            />
+          </Row>
+
+          <Row label={t('settings.discordWebhook')} help={t('settings.discordWebhookHelp')}>
+            <TextField
+              label={t('settings.discordWebhook')}
+              wide
+              mono
+              value={draft.discordWebhookUrl}
+              placeholder="https://discord.com/api/webhooks/..."
+              onChange={discordWebhookUrl => update({discordWebhookUrl})}
             />
           </Row>
         </Card>
@@ -1256,6 +1557,122 @@ export function Settings() {
               onChange={keyOverlayInClips => update({keyOverlayInClips})}
             />
           </Row>
+
+          <Row label={t('hud.enabled')} help={t('hud.enabledHelp')}>
+            <Toggle
+              label={t('hud.enabled')}
+              checked={draft.hudEnabled}
+              onChange={hudEnabled => update({hudEnabled})}
+            />
+          </Row>
+          {draft.hudEnabled ? (
+            <>
+              <Row label={t('hud.position')}>
+                <Select
+                  label={t('hud.position')}
+                  value={draft.hudPosition}
+                  onChange={hudPosition => update({hudPosition})}
+                  options={[
+                    ['top-right', t('settings.overlayTopRight')],
+                    ['top-left', t('settings.overlayTopLeft')],
+                    ['bottom-right', t('settings.overlayBottomRight')],
+                    ['bottom-left', t('settings.overlayBottomLeft')],
+                  ]}
+                />
+              </Row>
+              <Row label={t('hud.scale')}>
+                <Slider
+                  label={t('hud.scale')}
+                  value={draft.hudScale}
+                  min={70}
+                  max={160}
+                  step={10}
+                  onChange={hudScale => update({hudScale})}
+                  format={v => `${v}%`}
+                />
+              </Row>
+              <Row label={t('hud.opacity')}>
+                <Slider
+                  label={t('hud.opacity')}
+                  value={draft.hudOpacity}
+                  min={40}
+                  max={100}
+                  step={5}
+                  onChange={hudOpacity => update({hudOpacity})}
+                  format={v => `${v}%`}
+                />
+              </Row>
+              <Row label={t('hud.showMic')}>
+                <Toggle
+                  label={t('hud.showMic')}
+                  checked={draft.hudShowMic}
+                  onChange={hudShowMic => update({hudShowMic})}
+                />
+              </Row>
+              <Row label={t('hud.showLayers')}>
+                <Toggle
+                  label={t('hud.showLayers')}
+                  checked={draft.hudShowLayers}
+                  onChange={hudShowLayers => update({hudShowLayers})}
+                />
+              </Row>
+            </>
+          ) : null}
+
+          <Row label={t('webcam.enabled')} help={t('webcam.enabledHelp')}>
+            <Toggle
+              label={t('webcam.enabled')}
+              checked={draft.webcamEnabled}
+              onChange={webcamEnabled => update({webcamEnabled})}
+            />
+          </Row>
+          {draft.webcamEnabled ? (
+            <>
+              <Row label={t('webcam.device')}>
+                <Select
+                  label={t('webcam.device')}
+                  value={draft.webcamDevice}
+                  onChange={webcamDevice => update({webcamDevice})}
+                  options={[
+                    ['', t('webcam.autoDevice')],
+                    ...webcams.map((c): [string, string] => [c.id, c.label || `${c.name} (${c.id})`]),
+                  ]}
+                />
+              </Row>
+              <Row label={t('webcam.position')}>
+                <Select
+                  label={t('webcam.position')}
+                  value={draft.webcamPosition}
+                  onChange={webcamPosition => update({webcamPosition})}
+                  options={[
+                    ['bottom-right', t('settings.overlayBottomRight')],
+                    ['bottom-left', t('settings.overlayBottomLeft')],
+                    ['top-right', t('settings.overlayTopRight')],
+                    ['top-left', t('settings.overlayTopLeft')],
+                  ]}
+                />
+              </Row>
+              <Row label={t('webcam.shape')}>
+                <Select
+                  label={t('webcam.shape')}
+                  value={draft.webcamShape}
+                  onChange={webcamShape => update({webcamShape})}
+                  options={[
+                    ['rounded', t('webcam.shapeRounded')],
+                    ['circle', t('webcam.shapeCircle')],
+                    ['rect', t('webcam.shapeRect')],
+                  ]}
+                />
+              </Row>
+              <Row label={t('webcam.mirror')}>
+                <Toggle
+                  label={t('webcam.mirror')}
+                  checked={draft.webcamMirror}
+                  onChange={webcamMirror => update({webcamMirror})}
+                />
+              </Row>
+            </>
+          ) : null}
         </Card>
 
         {/* ── Appearance ────────────────────────────────────────── */}
@@ -1413,6 +1830,19 @@ export function Settings() {
           {saving ? t('settings.saving') : t('settings.saveSettings')}
         </button>
       </div>
+
+      <CaptureSourceModal
+        open={sourcePickerOpen}
+        onClose={() => setSourcePickerOpen(false)}
+        currentTarget={status.capture_target ?? null}
+        onChanged={(target, message) => {
+          dispatch({type: 'ws', msg: {type: 'status', capture_target: target}});
+          notify({kind: 'info', title: message, tone: 'accent', holdMs: 3500});
+        }}
+        onError={message =>
+          notify({kind: 'error', title: t('capturePicker.applyFailed'), detail: message, tone: 'error', holdMs: 6000})
+        }
+      />
 
       <Modal
         open={wfMicPrompt}

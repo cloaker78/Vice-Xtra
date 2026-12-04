@@ -67,8 +67,105 @@ FPS = 60
 MAX_EXTENT = 3600.0
 GAP_EPS = 0.05
 
+ASPECT_RATIOS: dict[str, tuple[int, int]] = {
+    "16:9": (1920, 1080),
+    "9:16": (1080, 1920),
+    "1:1":  (1080, 1080),
+    "4:5":  (1080, 1350),
+}
+ASPECT_MODES = frozenset({"blur_bg", "crop", "fit"})
+OUTPUT_FORMATS = frozenset({"mp4", "gif"})
+
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 _COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def _atempo_chain(speed: float) -> list[str]:
+    """Decompose an arbitrary playback speed into chained ffmpeg atempo filters
+    (each strictly within [0.5, 2.0])."""
+    if abs(speed - 1.0) < 1e-3:
+        return []
+    parts: list[str] = []
+    rem = float(speed)
+    while rem > 2.0 + 1e-6:
+        parts.append("atempo=2")
+        rem /= 2.0
+    while rem < 0.5 - 1e-6:
+        parts.append("atempo=0.5")
+        rem /= 0.5
+    if abs(rem - 1.0) >= 1e-3:
+        parts.append(f"atempo={_n(rem)}")
+    return parts
+
+
+def _normalize_video_filters(raw: object) -> dict:
+    """Sanitize optional per-clip visual filter adjustments."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    try:
+        b = _r3(min(0.5, max(-0.5, float(raw.get("brightness", 0.0)))))
+        if abs(b) >= 0.005:
+            out["brightness"] = b
+    except (TypeError, ValueError):
+        pass
+    try:
+        c = _r3(min(2.0, max(0.5, float(raw.get("contrast", 1.0)))))
+        if abs(c - 1.0) >= 0.005:
+            out["contrast"] = c
+    except (TypeError, ValueError):
+        pass
+    try:
+        s = _r3(min(2.5, max(0.0, float(raw.get("saturation", 1.0)))))
+        if abs(s - 1.0) >= 0.005:
+            out["saturation"] = s
+    except (TypeError, ValueError):
+        pass
+    try:
+        blur = _r3(min(12.0, max(0.0, float(raw.get("blur", 0.0)))))
+        if blur >= 0.2:
+            out["blur"] = blur
+    except (TypeError, ValueError):
+        pass
+    if bool(raw.get("vignette", False)):
+        out["vignette"] = True
+    try:
+        zoom = _r3(min(2.5, max(1.0, float(raw.get("zoom", 1.0)))))
+        if zoom > 1.005:
+            out["zoom"] = zoom
+    except (TypeError, ValueError):
+        pass
+    return out
+
+
+def _video_filter_suffix(filters: Optional[dict], w: int, h: int) -> str:
+    """Build ffmpeg filter fragment for per-clip visual adjustments."""
+    if not filters:
+        return ""
+    parts: list[str] = []
+    b = float(filters.get("brightness", 0.0))
+    c = float(filters.get("contrast", 1.0))
+    s = float(filters.get("saturation", 1.0))
+    if abs(b) >= 0.005 or abs(c - 1.0) >= 0.005 or abs(s - 1.0) >= 0.005:
+        eq_bits = []
+        if abs(b) >= 0.005:
+            eq_bits.append(f"brightness={_n(b)}")
+        if abs(c - 1.0) >= 0.005:
+            eq_bits.append(f"contrast={_n(c)}")
+        if abs(s - 1.0) >= 0.005:
+            eq_bits.append(f"saturation={_n(s)}")
+        parts.append("eq=" + ":".join(eq_bits))
+    blur = float(filters.get("blur", 0.0))
+    if blur >= 0.2:
+        parts.append(f"boxblur={_n(blur)}:1")
+    if filters.get("vignette"):
+        parts.append("vignette")
+    zoom = float(filters.get("zoom", 1.0))
+    if zoom > 1.005:
+        zw = max(w, int(round(w * zoom)) // 2 * 2)
+        zh = max(h, int(round(h * zoom)) // 2 * 2)
+        parts.append(f"scale={zw}:{zh},crop={w}:{h}")
+    return ("," + ",".join(parts)) if parts else ""
 
 
 def font_dir() -> Path:
@@ -114,7 +211,8 @@ def _r3(x: float) -> float:
     return round(float(x), 3)
 
 
-def validate_project(raw: dict, sources: dict[str, Source]) -> tuple[dict, list[str]]:
+def validate_project(raw: dict, sources: dict[str, Source],
+                     audio_sources: Optional[dict[str, Source]] = None) -> tuple[dict, list[str]]:
     """Normalize a project for rendering. Returns (project, errors); the
     project is only renderable when errors is empty. Structural problems are
     errors; cosmetic text styling falls back to defaults instead so a stale
@@ -122,6 +220,7 @@ def validate_project(raw: dict, sources: dict[str, Source]) -> tuple[dict, list[
     errors: list[str] = []
     tracks: list[dict] = []
     seen_tracks: set[str] = set()
+    audio_sources = audio_sources or {}
 
     for t in raw.get("tracks") or []:
         if not isinstance(t, dict):
@@ -134,8 +233,22 @@ def validate_project(raw: dict, sources: dict[str, Source]) -> tuple[dict, list[
             errors.append(f"track {tid}: duplicate id")
             continue
         seen_tracks.add(tid)
-        tracks.append({"id": tid, "type": ttype,
-                       "label": str(t.get("label", tid))[:8] or tid})
+        entry: dict = {"id": tid, "type": ttype,
+                       "label": str(t.get("label", tid))[:24] or tid}
+        if t.get("muted"):
+            entry["muted"] = True
+        if t.get("solo"):
+            entry["solo"] = True
+        if "volume" in t:
+            try:
+                tvol = float(t["volume"])
+                if 0.0 <= tvol <= 2.0:
+                    entry["volume"] = _r3(tvol)
+            except (TypeError, ValueError):
+                pass
+        if isinstance(t.get("color"), str) and _COLOR_RE.match(t["color"]):
+            entry["color"] = t["color"]
+        tracks.append(entry)
 
     if sum(1 for t in tracks if t["type"] == "text") != 1:
         errors.append("project needs exactly one text track")
@@ -175,20 +288,46 @@ def validate_project(raw: dict, sources: dict[str, Source]) -> tuple[dict, list[
         out = {"id": iid, "kind": kind, "trackId": tid, "start": start, "dur": dur}
 
         if kind in ("clip", "audio"):
-            cid = str(it.get("clipId", ""))
-            src = sources.get(cid)
-            if src is None:
-                errors.append(f"item {iid}: clip {cid or '?'} is missing")
-                continue
+            aid = str(it.get("audioAssetId", "") or "").strip() if kind == "audio" else ""
+            cid = str(it.get("clipId", "") or "")
+            if aid:
+                src = audio_sources.get(aid) or sources.get(aid)
+                if src is None:
+                    errors.append(f"item {iid}: audio asset {aid} is missing")
+                    continue
+                src_label = aid
+            else:
+                src = sources.get(cid)
+                if src is None:
+                    errors.append(f"item {iid}: clip {cid or '?'} is missing")
+                    continue
+                src_label = cid
             try:
                 offset = _r3(max(0.0, float(it.get("offset", 0))))
             except (TypeError, ValueError):
                 offset = 0.0
-            if src.duration > 0 and offset + dur > src.duration + GAP_EPS:
-                errors.append(f"item {iid}: uses more of {cid} than it has")
+            speed = 1.0
+            if "speed" in it:
+                try:
+                    raw_speed = float(it["speed"])
+                    if not (0.25 <= raw_speed <= 4.0):
+                        errors.append(f"item {iid}: speed must be between 0.25 and 4")
+                        continue
+                    speed = _r3(raw_speed)
+                except (TypeError, ValueError):
+                    errors.append(f"item {iid}: speed must be a number")
+                    continue
+            media_span = _r3(dur * speed) if abs(speed - 1.0) >= 1e-3 else dur
+            if src.duration > 0 and offset + media_span > src.duration + GAP_EPS:
+                errors.append(f"item {iid}: uses more of {src_label} than it has")
                 continue
-            out["clipId"] = cid
+            if aid:
+                out["audioAssetId"] = aid
+            else:
+                out["clipId"] = cid
             out["offset"] = offset
+            if abs(speed - 1.0) >= 1e-3:
+                out["speed"] = speed
             if kind == "audio":
                 stream = it.get("audioStream", 0)
                 count = src.audio_streams if src.audio_streams is not None else int(src.has_audio)
@@ -199,14 +338,31 @@ def validate_project(raw: dict, sources: dict[str, Source]) -> tuple[dict, list[
                 if type(volume) not in (int, float) or not 0 <= volume <= 1:
                     errors.append(f"item {iid}: volume must be between 0 and 1")
                     continue
+                if "gain" in it:
+                    gain = it["gain"]
+                    if type(gain) not in (int, float) or not 0 <= gain <= 2:
+                        errors.append(f"item {iid}: gain must be between 0 and 2")
+                        continue
+                    out["gain"] = _r3(gain)
                 if "muted" in it and type(it["muted"]) is not bool:
                     errors.append(f"item {iid}: muted must be a boolean")
                     continue
                 for key in ("audioStream", "volume", "muted"):
                     if key in it:
                         out[key] = it[key]
+                for fkey in ("fadeIn", "fadeOut"):
+                    if fkey in it:
+                        try:
+                            fv = _r3(min(dur, max(0.0, float(it[fkey]))))
+                            if fv > 0:
+                                out[fkey] = fv
+                        except (TypeError, ValueError):
+                            pass
             if kind == "clip":
                 out["muted"] = bool(it.get("muted", False))
+                filters = _normalize_video_filters(it.get("filters"))
+                if filters:
+                    out["filters"] = filters
                 trans = it.get("trans")
                 if isinstance(trans, dict) and trans.get("fx") in FX_NAMES:
                     try:
@@ -311,11 +467,19 @@ def text_file_contents(project: dict, text_dir: Path) -> dict[Path, str]:
 
 
 def _segment(idx: int, offset: float, dur: float, w: int, h: int,
-             extra: str = "", pix: str = "yuv420p") -> str:
-    return (f"[{idx}:v]trim=start={_n(offset)}:end={_n(offset + dur)},"
-            f"setpts=PTS-STARTPTS,fps={FPS},"
+             extra: str = "", pix: str = "yuv420p", *,
+             speed: float = 1.0, filters: Optional[dict] = None) -> str:
+    if abs(speed - 1.0) >= 1e-3:
+        src_end = offset + dur * speed
+        pts_expr = f"setpts=(PTS-STARTPTS)/{_n(speed)}"
+    else:
+        src_end = offset + dur
+        pts_expr = "setpts=PTS-STARTPTS"
+    vfx = _video_filter_suffix(filters, w, h)
+    return (f"[{idx}:v]trim=start={_n(offset)}:end={_n(src_end)},"
+            f"{pts_expr},fps={FPS},"
             f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
-            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,settb=AVTB,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1{vfx},settb=AVTB,"
             f"format={pix}{extra}")
 
 
@@ -375,15 +539,18 @@ class _VideoChain:
         it = el["it"]
         src = ctx.sources[it["clipId"]]
         dur = it["dur"]
+        speed = float(it.get("speed", 1.0))
         media_ext = 0.0
         if ext > 0:
-            media_ext = min(ext, max(0.0, _r3(src.duration - it["offset"] - dur)))
+            avail = max(0.0, _r3((src.duration - it["offset"]) / max(speed, 0.25) - dur))
+            media_ext = min(ext, avail)
         extra = prefix + suffix
         if ext - media_ext > 1e-3:
             extra += f",tpad=stop_mode=clone:stop_duration={_n(ext - media_ext)}"
         ctx.lines.append(_segment(ctx.input_idx[it["clipId"]], it["offset"],
                                   dur + media_ext, ctx.w, ctx.h, extra,
-                                  self.pix) + f"[{lbl}]")
+                                  self.pix, speed=speed,
+                                  filters=it.get("filters")) + f"[{lbl}]")
         return lbl
 
     def _pipe(self, expr: str) -> None:
@@ -536,31 +703,89 @@ def discord_bitrates(duration: float, audio_streams: int = 1,
     return video_kbps, DISCORD_AUDIO_KBPS
 
 
+def _apply_aspect_ratio(lines: list[str], ctx: _GraphCtx, cur: str,
+                        aspect_ratio: str, aspect_mode: str) -> str:
+    """Reframe the composited program stream into a target aspect ratio
+    (e.g. 9:16 vertical for TikTok/Shorts/Reels with blurred backdrop or crop)."""
+    dims = ASPECT_RATIOS.get(aspect_ratio)
+    if not dims:
+        return cur
+    tw, th = dims
+    mode = aspect_mode if aspect_mode in ASPECT_MODES else "blur_bg"
+    out = ctx.label("ar")
+    if mode == "crop":
+        lines.append(
+            f"[{cur}]scale={tw}:{th}:force_original_aspect_ratio=increase,"
+            f"crop={tw}:{th},setsar=1[{out}]"
+        )
+    elif mode == "fit":
+        lines.append(
+            f"[{cur}]scale={tw}:{th}:force_original_aspect_ratio=decrease,"
+            f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2,setsar=1[{out}]"
+        )
+    else:
+        bg = ctx.label("arbg")
+        fg = ctx.label("arfg")
+        bgb = ctx.label("arbgb")
+        fgs = ctx.label("arfgs")
+        lines.append(f"[{cur}]split=2[{bg}][{fg}]")
+        lines.append(
+            f"[{bg}]scale={tw}:{th}:force_original_aspect_ratio=increase,"
+            f"crop={tw}:{th},boxblur=24:4[{bgb}]"
+        )
+        lines.append(
+            f"[{fg}]scale={tw}:{th}:force_original_aspect_ratio=decrease[{fgs}]"
+        )
+        lines.append(
+            f"[{bgb}][{fgs}]overlay=(W-w)/2:(H-h)/2,setsar=1[{out}]"
+        )
+    return out
+
+
 def build_export_cmd(project: dict, sources: dict[str, Source], out_path: Path,
                      *, accent: str = "#0099ff", fonts: Optional[Path] = None,
                      text_dir: Optional[Path] = None,
                      discord_optimized: bool = False,
                      key_burn: Optional[KeyBurn] = None,
-                     discord_max_mb: int = DISCORD_MAX_MB) -> list[str]:
+                     discord_max_mb: int = DISCORD_MAX_MB,
+                     audio_sources: Optional[dict[str, Source]] = None,
+                     aspect_ratio: str = "source",
+                     aspect_mode: str = "blur_bg",
+                     output_format: str = "mp4") -> list[str]:
     """Build the full ffmpeg argv for a validated project. Pure: callers
     write out the text files (text_file_contents) before running it."""
     fonts = fonts or font_dir()
     text_dir = text_dir or PROJECT_PATH.parent
+    audio_sources = audio_sources or {}
+    fmt = output_format if output_format in OUTPUT_FORMATS else "mp4"
     w, h, _ = canvas_for(project, sources)
     extent = project_extent(project)
     if not _COLOR_RE.match(accent):
         accent = "#0099ff"
 
+    tracks_by_id = {t["id"]: t for t in project["tracks"]}
     video_tracks = [t["id"] for t in project["tracks"] if t["type"] == "video"]
     main_id = video_tracks[-1]
     lane = lambda tid: [i for i in project["items"] if i["trackId"] == tid]
 
+    # Collect unique media inputs: video clips + external audio assets.
     input_order: list[str] = []
+    input_paths: dict[str, Path] = {}
     for it in project["items"]:
+        aid = it.get("audioAssetId")
+        if aid:
+            key = f"__asset__:{aid}"
+            if key not in input_paths:
+                src = audio_sources.get(aid) or sources.get(aid)
+                if src is not None:
+                    input_order.append(key)
+                    input_paths[key] = src.path
+            continue
         cid = it.get("clipId")
-        if cid and cid not in input_order:
+        if cid and cid not in input_paths:
             input_order.append(cid)
-    input_idx = {cid: i for i, cid in enumerate(input_order)}
+            input_paths[cid] = sources[cid].path
+    input_idx = {key: i for i, key in enumerate(input_order)}
 
     ctx = _GraphCtx(w, h, accent, sources, input_idx)
     lines = ctx.lines
@@ -576,6 +801,8 @@ def build_export_cmd(project: dict, sources: dict[str, Source], out_path: Path,
     # the program. Alpha does the masking, so no enable window is needed. The
     # earliest listed track is overlaid last so it wins, matching the preview.
     for tid in reversed(video_tracks[:-1]):
+        if tracks_by_id.get(tid, {}).get("muted"):
+            continue
         upper = _VideoChain(ctx, transparent=True).build(lane(tid), extent,
                                                          pad_tail=False)
         if upper is None:
@@ -608,25 +835,93 @@ def build_export_cmd(project: dict, sources: dict[str, Source], out_path: Path,
         cur = _burn_keys(lines, ctx, cur, key_burn, lane(main_id), w, h,
                          len(input_order), image_inputs)
 
+    if aspect_ratio and aspect_ratio != "source":
+        cur = _apply_aspect_ratio(lines, ctx, cur, aspect_ratio, aspect_mode)
+
     vout = cur
 
-    # Audio: every unmuted clip item plus every audio item mixes over a
-    # silent anchor that pins the output length.
-    contribs = [it for it in project["items"]
-                if it.get("clipId") and sources[it["clipId"]].has_audio
-                and it["kind"] in ("audio", "clip") and not it.get("muted")]
+    if fmt == "gif":
+        gif_s0, gif_s1, gif_p, gif_out = (
+            ctx.label("gs"), ctx.label("gs"), ctx.label("gp"), ctx.label("go"),
+        )
+        lines.append(
+            f"[{vout}]fps=15,scale=min(640\\,iw):-2:flags=lanczos,"
+            f"split[{gif_s0}][{gif_s1}]"
+        )
+        lines.append(f"[{gif_s0}]palettegen=stats_mode=diff[{gif_p}]")
+        lines.append(f"[{gif_s1}][{gif_p}]paletteuse=dither=bayer:bayer_scale=3[{gif_out}]")
+
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats",
+               "-progress", "pipe:1"]
+        for key in input_order:
+            cmd += ["-i", str(input_paths[key])]
+        for image in image_inputs:
+            cmd += ["-loop", "1", "-t", _n(extent), "-i", str(image)]
+        cmd += [
+            "-filter_complex", ";".join(lines),
+            "-map", f"[{gif_out}]",
+            "-t", _n(extent),
+            "-f", "gif",
+            "-y", str(out_path),
+        ]
+        return cmd
+
+    # Audio: respect track-level solo & mute, per-item mute, gain, speed,
+    # fade-in/fade-out, and external audio assets.
+    audio_tracks = [t for t in project["tracks"] if t["type"] == "audio"]
+    any_solo = any(t.get("solo") for t in audio_tracks)
+
+    def _item_audio_active(it: dict) -> bool:
+        if it["kind"] not in ("audio", "clip") or it.get("muted"):
+            return False
+        track = tracks_by_id.get(it["trackId"], {})
+        if track.get("muted"):
+            return False
+        if it["kind"] == "audio" and any_solo and not track.get("solo"):
+            return False
+        aid = it.get("audioAssetId")
+        if aid:
+            src = audio_sources.get(aid) or sources.get(aid)
+            return bool(src and src.has_audio)
+        cid = it.get("clipId")
+        return bool(cid and cid in sources and sources[cid].has_audio)
+
+    contribs = [it for it in project["items"] if _item_audio_active(it)]
     contribs.sort(key=lambda i: (i["start"], i["id"]))
     lines.append(f"anullsrc=r={AUDIO_RATE}:cl=stereo,atrim=0:{_n(extent)}[ab]")
     alabels = ["ab"]
     for k, it in enumerate(contribs):
-        lines.append(
-            f"[{input_idx[it['clipId']]}:a:{it.get('audioStream', 0)}]"
-            + (f"aresample={AUDIO_RATE}:async=1:first_pts=0," if it["kind"] == "audio" else "") +
-            f"atrim=start={_n(it['offset'])}:end={_n(it['offset'] + it['dur'])},"
-            f"asetpts=PTS-STARTPTS,"
-            f"aformat=sample_rates={AUDIO_RATE}:channel_layouts=stereo,"
-            + (f"volume={_n(it['volume'])}," if it.get("volume", 1) != 1 else "") +
-            f"adelay={round(it['start'] * 1000)}:all=1[a{k}]")
+        aid = it.get("audioAssetId")
+        ikey = f"__asset__:{aid}" if aid else it["clipId"]
+        track = tracks_by_id.get(it["trackId"], {})
+        speed = float(it.get("speed", 1.0))
+        src_end = it["offset"] + (it["dur"] * speed if abs(speed - 1.0) >= 1e-3 else it["dur"])
+        eff_vol = _r3(float(it.get("volume", 1.0))
+                      * float(it.get("gain", 1.0))
+                      * float(track.get("volume", 1.0)))
+        eff_vol = min(4.0, max(0.0, eff_vol))
+        tempo_filters = _atempo_chain(speed)
+        fades: list[str] = []
+        fade_in = float(it.get("fadeIn", 0.0) or 0.0)
+        fade_out = float(it.get("fadeOut", 0.0) or 0.0)
+        if fade_in > 0:
+            fades.append(f"afade=t=in:st=0:d={_n(min(fade_in, it['dur']))}")
+        if fade_out > 0:
+            fd = min(fade_out, it["dur"])
+            fades.append(f"afade=t=out:st={_n(max(0.0, it['dur'] - fd))}:d={_n(fd)}")
+
+        chain = (
+            f"[{input_idx[ikey]}:a:{it.get('audioStream', 0)}]"
+            + (f"aresample={AUDIO_RATE}:async=1:first_pts=0," if it["kind"] == "audio" else "")
+            + f"atrim=start={_n(it['offset'])}:end={_n(src_end)},"
+            + "asetpts=PTS-STARTPTS,"
+            + (",".join(tempo_filters) + "," if tempo_filters else "")
+            + f"aformat=sample_rates={AUDIO_RATE}:channel_layouts=stereo,"
+            + (f"volume={_n(eff_vol)}," if abs(eff_vol - 1.0) >= 1e-3 else "")
+            + (",".join(fades) + "," if fades else "")
+            + f"adelay={round(it['start'] * 1000)}:all=1[a{k}]"
+        )
+        lines.append(chain)
         alabels.append(f"a{k}")
     if len(alabels) == 1:
         lines.append("[ab]anull[aout]")
@@ -649,8 +944,8 @@ def build_export_cmd(project: dict, sources: dict[str, Source], out_path: Path,
 
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats",
            "-progress", "pipe:1"]
-    for cid in input_order:
-        cmd += ["-i", str(sources[cid].path)]
+    for key in input_order:
+        cmd += ["-i", str(input_paths[key])]
     for image in image_inputs:
         cmd += ["-loop", "1", "-t", _n(extent), "-i", str(image)]
     cmd += [
@@ -711,19 +1006,22 @@ def _burn_keys(lines: list[str], ctx: "_GraphCtx", cur: str, burn: KeyBurn,
 
 # ── export naming ────────────────────────────────────────────────────────────
 
-def sanitize_export_name(name: str) -> Optional[str]:
-    """Same rules as clip rename. Returns the final filename (always .mp4) or
+def sanitize_export_name(name: str, *, ext: str = "mp4") -> Optional[str]:
+    """Same rules as clip rename. Returns the final filename (default .mp4) or
     None when nothing usable is left."""
     stem = slugify_clip_name(name)
-    return f"{stem}.mp4" if stem else None
+    suffix = "gif" if ext == "gif" else "mp4"
+    return f"{stem}.{suffix}" if stem else None
 
 
-def default_export_name(out_dir: Path) -> str:
+def default_export_name(out_dir: Path, *, ext: str = "mp4") -> str:
+    suffix = "gif" if ext == "gif" else "mp4"
     n = 1
-    while (out_dir / f"Vice_Edit_{n}.mp4").exists() or \
+    while (out_dir / f"Vice_Edit_{n}.{suffix}").exists() or \
+          (out_dir / f"Vice_Edit_{n}.mp4").exists() or \
           (out_dir / f"Vice_Edit_{n}.mkv").exists():
         n += 1
-    return f"Vice_Edit_{n}.mp4"
+    return f"Vice_Edit_{n}.{suffix}"
 
 
 # ── project store ────────────────────────────────────────────────────────────

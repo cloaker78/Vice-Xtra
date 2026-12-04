@@ -117,6 +117,11 @@ _SPECS: dict[str, tuple[tuple[float, float], ...]] = {
     "highlight":     ((988, 0.06),),
     # Short and bright, so it lands like a shutter rather than the clip ping.
     "screenshot":    ((1318, 0.04), (1760, 0.05)),
+    # Crisp toggle feedback for global microphone mute / unmute hotkeys.
+    "mic_muted":     ((520, 0.05), (360, 0.07)),
+    "mic_unmuted":   ((440, 0.05), (660, 0.07)),
+    # Distinct triple-chime when auto-clipping catches a highlight event.
+    "autoclip":      ((880, 0.05), (1109, 0.05), (1318, 0.09)),
 }
 
 # Sound packs: "classic" is the synthesised tones above. Another pack is a
@@ -213,18 +218,59 @@ def _wav_for(name: str, volume: float, pack: str = CLASSIC) -> bytes:
 # Stable temp paths so we never accumulate files
 _TMP_DIR = Path("/tmp/vice")
 
+# Optional PipeWire/PulseAudio sink override managed by PipeWireLayerRouter so
+# Vice's own clipping sounds either land on the dedicated `vice_layer_sfx`
+# track or go straight to the hardware output sink — never leaking into the
+# recorded Game Audio track.
+_sfx_sink_device: Optional[str] = None
+VICE_SFX_CLIENT_NAME = "Vice-SFX"
+
+
+def set_sfx_playback_device(device: Optional[str]) -> None:
+    """Route Vice notification audio to a specific PipeWire/Pulse sink (or None for default)."""
+    global _sfx_sink_device
+    _sfx_sink_device = (device or "").strip() or None
+
+
+def get_sfx_playback_device() -> Optional[str]:
+    return _sfx_sink_device
+
 
 def _find_player() -> Optional[str]:
-    for p in ("paplay", "aplay", "ffplay"):
+    for p in ("paplay", "pw-play", "aplay", "ffplay"):
         found = shutil.which(p)
         if found:
             return found
     return None
 
 
-def _player_cmd(player: str, wav_path: Path) -> list[str]:
-    if "ffplay" in player:
+def _player_cmd(player: str, wav_path: Path, device: Optional[str] = None) -> list[str]:
+    target = device if device is not None else _sfx_sink_device
+    base = Path(player).name
+    if "ffplay" in base:
         return [player, "-nodisp", "-autoexit", "-loglevel", "quiet", str(wav_path)]
+    if base == "paplay":
+        cmd = [
+            player,
+            f"--client-name={VICE_SFX_CLIENT_NAME}",
+            "--stream-name=vice-sfx",
+            f"--property=application.name={VICE_SFX_CLIENT_NAME}",
+            "--property=media.role=event",
+        ]
+        if target:
+            cmd += [f"--device={target}"]
+        cmd.append(str(wav_path))
+        return cmd
+    if base == "pw-play":
+        cmd = [
+            player,
+            "--media-role=Notification",
+            f"--props=application.name={VICE_SFX_CLIENT_NAME}",
+        ]
+        if target:
+            cmd += [f"--target={target}"]
+        cmd.append(str(wav_path))
+        return cmd
     return [player, str(wav_path)]
 
 
@@ -459,6 +505,22 @@ def play_screenshot(volume: float = 1.0, custom: Optional[str] = None,
                     pack: str = CLASSIC) -> None:
     """Fire-and-forget: play the screenshot-taken notification sound."""
     _fire("screenshot", volume, custom, pack)
+
+
+def play_mic_muted(volume: float = 1.0, pack: str = CLASSIC) -> None:
+    """Fire-and-forget: play the microphone-muted click tone."""
+    _fire("mic_muted", volume, None, pack)
+
+
+def play_mic_unmuted(volume: float = 1.0, pack: str = CLASSIC) -> None:
+    """Fire-and-forget: play the microphone-unmuted click tone."""
+    _fire("mic_unmuted", volume, None, pack)
+
+
+def play_autoclip(volume: float = 1.0, custom: Optional[str] = None,
+                  pack: str = CLASSIC) -> None:
+    """Fire-and-forget: play the auto-clip triggered chime."""
+    _fire("autoclip", volume, custom, pack)
 
 
 async def try_custom(custom: str) -> str:

@@ -53,11 +53,16 @@ from .media import cleanup_temp_files, probe_media
 from .overlay_host import KeyOverlayHost
 from .platform_info import detect_platform
 from . import gsr_install
+from . import pipewire
+from .autoclip import AutoClipManager
+from .hud_host import HudOverlayHost
+from .storage import enforce_storage_quota
 from .voice import VoiceListener, get_model_path, is_vosk_available
-from .recorder import (GSR_WINDOW_CAPTURE_WAYLAND_ERROR, GSRRecorder, capture_screenshot,
-                       create_recorder, filename_tag, gsr_flatpak_installed, gsr_source,
-                       refresh_gsr_probes,
-                       gsr_window_capture_supported, reap_orphaned_captures)
+from .recorder import (GSR_PORTAL_CANCELED_ERROR, GSR_WINDOW_CAPTURE_WAYLAND_ERROR, GSRRecorder,
+                       capture_screenshot, create_recorder, filename_tag, gsr_flatpak_installed,
+                       gsr_source, refresh_gsr_probes, set_active_virtual_sinks,
+                       gsr_wayland_game_capture_supported, gsr_window_capture_supported,
+                       reap_orphaned_captures)
 from .runtime import (
     actual_home_dir,
     claim_daemon_lock,
@@ -202,6 +207,9 @@ class ViceDaemon:
         self.key_ring: Optional[KeyRing] = None
         self.key_overlay = KeyOverlayHost(self._on_key_overlay_moved, self._on_key_overlay_state)
         self.voice = VoiceListener(on_trigger=self._handle_clip_hotkey)
+        self.pw_router = pipewire.PipeWireLayerRouter()
+        self.autoclip = AutoClipManager(self._handle_autoclip_trigger)
+        self.hud = HudOverlayHost(self._on_hud_state)
         self.hotkeys_available = can_access_hotkeys()
         self._clip_lock  = asyncio.Lock()
         self._clip_count = 0
@@ -247,6 +255,12 @@ class ViceDaemon:
         # Window id capture is pinned to, when window_capture is on and a
         # recognized game (games.json) is focused. None means full display.
         self._window_capture_id: Optional[str] = None
+        self._window_capture_region: Optional[tuple[int, int, int, int]] = None
+        self._window_capture_monitor: Optional[str] = None
+        self._portal_capture_active: bool = False
+        self._game_idle_paused: bool = False
+        self._manual_target: Optional[dict] = None
+        self._window_capture_task_mode: Optional[str] = None
         self._window_capture_task: Optional[asyncio.Task] = None
         self._gsr_install_task: Optional[asyncio.Task] = None
         # Window ids a pin already failed on. Every attempt restarts the
@@ -283,6 +297,10 @@ class ViceDaemon:
             reap_orphaned_captures()
         except Exception:
             log.exception("Could not check for a leftover recorder")
+        try:
+            pipewire.reap_orphaned_pipewire_modules()
+        except Exception:
+            log.debug("Could not check for leftover PipeWire layer modules", exc_info=True)
 
         # Share server (web UI + REST API + WebSocket)
         if self.cfg.sharing.enabled:
@@ -293,6 +311,17 @@ class ViceDaemon:
             self.share.apply_config_cb = self._apply_live_config
             self.share.key_overlay_move_cb = self.key_overlay.set_moving
             self.share.install_gsr_cb = self._install_gsr
+            self.share.get_audio_tray_cb = self._get_audio_tray
+            self.share.apply_audio_preset_cb = self._apply_audio_preset
+            self.share.toggle_mic_mute_cb = self._toggle_mic_mute
+            self.share.route_audio_apps_cb = self._route_audio_apps_now
+            self.share.handle_gsi_cb = self.autoclip.handle_gsi
+            self.share.get_autoclip_status_cb = lambda: {
+                **self.autoclip.state(),
+                "gsi_endpoint": f"http://127.0.0.1:{self.cfg.sharing.port}/api/gsi",
+            }
+            self.share.list_windows_cb = self._list_windows_for_picker
+            self.share.set_capture_target_cb = self._set_manual_capture_target
             try:
                 await self.share.start()
             except Exception:
@@ -301,6 +330,10 @@ class ViceDaemon:
                     self.cfg.sharing.port,
                 )
                 raise
+
+        # Prepare PipeWire multi-track audio layering BEFORE starting the recorder
+        # so virtual monitor sources exist and Vice's own SFX are isolated.
+        await self._sync_pipewire_layers()
 
         # Wire the recorder's callbacks. Must also run when a settings change
         # swaps in a new recorder, or game tagging and auto playlists silently
@@ -333,6 +366,12 @@ class ViceDaemon:
                 await self.recorder.stop()
             except Exception as exc:
                 log.debug("Recorder did not stop cleanly: %s", exc)
+            try:
+                await self.pw_router.stop()
+                set_active_virtual_sinks({})
+                audio.set_sfx_playback_device(None)
+            except Exception as exc:
+                log.debug("PipeWire layer router did not stop cleanly: %s", exc)
             if self.share:
                 try:
                     await self.share.stop()
@@ -429,6 +468,15 @@ class ViceDaemon:
                     "cpu_fallback": bool(getattr(self.recorder, "cpu_fallback", False)),
                     "cpu_fallback_reason": getattr(self.recorder, "cpu_fallback_reason", None),
                     "codec_fallback": bool(getattr(self.recorder, "codec_fallback", False)),
+                    "window_capture_unavailable": self._window_capture_unavailable(),
+                    "wayland_game_capture_mode": getattr(self.cfg.recording, "wayland_game_capture_mode", "region"),
+                    "capture_target": getattr(self, "_manual_target", None),
+                    "window_capture_wayland": bool(
+                        not gsr_window_capture_supported()
+                        and gsr_wayland_game_capture_supported(
+                            getattr(self.cfg.recording, "wayland_game_capture_mode", "region")
+                        )
+                    ),
                 })
             )
 
@@ -456,6 +504,8 @@ class ViceDaemon:
         await self._sync_key_overlay()
         if self.voice:
             await self.voice.sync(self.cfg.voice, self.cfg.recording.microphone_source)
+        await self._sync_autoclip()
+        await self._sync_hud()
 
         if self.cfg.updates.check_on_start:
             self._update_task = asyncio.create_task(self._update_check_soon())
@@ -483,6 +533,15 @@ class ViceDaemon:
                     "cpu_fallback": bool(getattr(self.recorder, "cpu_fallback", False)),
                     "cpu_fallback_reason": getattr(self.recorder, "cpu_fallback_reason", None),
                     "codec_fallback": bool(getattr(self.recorder, "codec_fallback", False)),
+                    "window_capture_unavailable": self._window_capture_unavailable(),
+                    "wayland_game_capture_mode": getattr(self.cfg.recording, "wayland_game_capture_mode", "region"),
+                    "capture_target": getattr(self, "_manual_target", None),
+                    "window_capture_wayland": bool(
+                        not gsr_window_capture_supported()
+                        and gsr_wayland_game_capture_supported(
+                            getattr(self.cfg.recording, "wayland_game_capture_mode", "region")
+                        )
+                    ),
                 })
             )
 
@@ -519,6 +578,10 @@ class ViceDaemon:
                 if self.key_ring is not None and self.cfg.overlay.keys_in_clips:
                     end = getattr(self.recorder, "last_save_signal_at", None) or time.monotonic()
                     asyncio.create_task(self._store_clip_keys(path, end))
+                if hasattr(self, "hud"):
+                    self.hud.toast(f"Clip saved: {path.stem}", "accent")
+            if getattr(self.cfg, "storage", None) and self.cfg.storage.auto_cleanup_enabled:
+                asyncio.create_task(self._run_storage_quota_async())
             asyncio.create_task(
                 self.share.broadcast({
                     "type": "status", "recording": self._ready, "ready": self._ready,
@@ -530,12 +593,22 @@ class ViceDaemon:
                     "cpu_fallback": bool(getattr(self.recorder, "cpu_fallback", False)),
                     "cpu_fallback_reason": getattr(self.recorder, "cpu_fallback_reason", None),
                     "codec_fallback": bool(getattr(self.recorder, "codec_fallback", False)),
+                    "window_capture_unavailable": self._window_capture_unavailable(),
+                    "wayland_game_capture_mode": getattr(self.cfg.recording, "wayland_game_capture_mode", "region"),
+                    "capture_target": getattr(self, "_manual_target", None),
+                    "window_capture_wayland": bool(
+                        not gsr_window_capture_supported()
+                        and gsr_wayland_game_capture_supported(
+                            getattr(self.cfg.recording, "wayland_game_capture_mode", "region")
+                        )
+                    ),
                 })
             )
 
     def _broadcast_status(self, recording: bool) -> None:
         if not self.share:
             return
+        wmode = getattr(self.cfg.recording, "wayland_game_capture_mode", "portal")
         asyncio.create_task(
             self.share.broadcast({
                 "type": "status", "recording": recording, "ready": self._ready,
@@ -547,6 +620,16 @@ class ViceDaemon:
                 "cpu_fallback": bool(getattr(self.recorder, "cpu_fallback", False)),
                 "cpu_fallback_reason": getattr(self.recorder, "cpu_fallback_reason", None),
                 "codec_fallback": bool(getattr(self.recorder, "codec_fallback", False)),
+                "window_capture_unavailable": self._window_capture_unavailable(),
+                "wayland_game_capture_mode": wmode,
+                "capture_target": getattr(self, "_manual_target", None),
+                "window_capture_wayland": bool(
+                    not gsr_window_capture_supported()
+                    and gsr_wayland_game_capture_supported(wmode)
+                ),
+                "audio_layering_enabled": bool(self.cfg.recording.audio_layering_enabled),
+                "audio_router_active": bool(getattr(self, "pw_router", None) and self.pw_router.active),
+                "mic_muted": bool(self.cfg.recording.mic_muted),
                 "disk": self._disk_stats(),
             })
         )
@@ -644,6 +727,14 @@ class ViceDaemon:
             now = time.time()
             resumed = (now - last_wall) > interval + 30.0
             last_wall = now
+            if (
+                getattr(self, "_game_idle_paused", False)
+                or self._config_apply_lock.locked()
+                or self._session_lock.locked()
+            ):
+                backoff = interval
+                deaths = 0
+                continue
             if self.recorder.is_healthy() and not resumed:
                 backoff = interval
                 deaths = 0
@@ -693,22 +784,23 @@ class ViceDaemon:
                     async with self._clip_lock:
                         if not resumed and self.recorder.is_healthy():
                             continue  # a config apply already replaced it
-                        if not resumed and self._window_capture_id:
-                            # The dead process was pinned to a game window,
-                            # relaunching against the same window id can come
-                            # back "healthy" but capturing solid black (the
-                            # window's NVFBC/capture session is wedged, not
-                            # just the process). Drop the pin so the restart
-                            # captures full-display, and let
-                            # _window_capture_loop re-resolve and re-pin the
-                            # window fresh on its next tick, the same
-                            # recovery a manual Game Capture off/on does.
+                        if not resumed and (self._window_capture_id or self._portal_capture_active):
                             log.warning(
                                 "Recorder died while pinned to a game window. "
-                                "Dropping the pin so it re-acquires the window fresh"
+                                "Dropping the pin so it re-acquires cleanly"
                             )
+                            was_portal = self._portal_capture_active
                             self._window_capture_id = None
+                            self._window_capture_region = None
+                            self._window_capture_monitor = None
+                            self._portal_capture_active = False
+                            if was_portal and self._manual_target and self._manual_target.get("mode") == "portal":
+                                self._manual_target = None
                             self.recorder.window_override = None
+                            self.recorder.region_override = None
+                            self.recorder.game_monitor_override = None
+                            self.recorder.portal_capture = False
+                            self.recorder.manual_window_capture = False
                         await self.recorder.stop()
                         await self.recorder.start()
             except Exception as exc:
@@ -749,6 +841,11 @@ class ViceDaemon:
         recorder.clip_tag_cb = self._clip_game_tag
         recorder.display_override = self._display_override
         recorder.window_override = self._window_capture_id
+        recorder.region_override = getattr(self, "_window_capture_region", None)
+        recorder.game_monitor_override = getattr(self, "_window_capture_monitor", None)
+        recorder.portal_capture = bool(getattr(self, "_portal_capture_active", False))
+        manual = getattr(self, "_manual_target", None)
+        recorder.manual_window_capture = bool(manual and manual.get("mode") == "window")
 
     async def _restart_recorder_for_config(self) -> bool:
         """Restart recorder without running two capture processes at once."""
@@ -861,28 +958,515 @@ class ViceDaemon:
         """Why Game Capture cannot pin a window on this session, or None."""
         if self._window_capture_refused:
             return self._window_capture_refused
-        return None if gsr_window_capture_supported() else "wayland"
+        if gsr_window_capture_supported():
+            return None
+        wmode = getattr(self.cfg.recording, "wayland_game_capture_mode", "portal")
+        if gsr_wayland_game_capture_supported(wmode):
+            return None
+        return "wayland"
+
+    def _clear_window_capture_pins(self, *, keep_manual: bool = False) -> None:
+        if keep_manual and getattr(self, "_manual_target", None):
+            return
+        self._window_capture_id = None
+        self._window_capture_region = None
+        self._window_capture_monitor = None
+        self._portal_capture_active = False
+        self._game_idle_paused = False
+        if not keep_manual:
+            self._manual_target = None
+        if getattr(self, "recorder", None) is not None:
+            self.recorder.window_override = None
+            self.recorder.region_override = None
+            self.recorder.game_monitor_override = None
+            self.recorder.portal_capture = False
+            self.recorder.manual_window_capture = False
 
     def _sync_window_capture_task(self) -> None:
         # Window pinning only exists on GSR (-w flag); segment backends would
         # just eat pointless recorder restarts for a pin that's never applied.
-        wanted = bool(self.cfg.recording.window_capture) and isinstance(self.recorder, GSRRecorder)
-        if wanted and self._window_capture_unavailable():
-            log.info("Game Capture is on, but gpu-screen-recorder can only capture a "
-                     "window in an X11 session. Recording the whole display")
+        manual = getattr(self, "_manual_target", None)
+        has_manual_window = bool(manual and manual.get("mode") == "window")
+        has_manual_lock = bool(manual)
+        # When the user explicitly locked Portal or a specific Monitor, stop
+        # the auto-capture polling loop so it never hijacks their choice!
+        if manual and manual.get("mode") in ("portal", "monitor"):
             wanted = False
+        else:
+            wanted = (bool(self.cfg.recording.window_capture) or has_manual_window) and isinstance(self.recorder, GSRRecorder)
+        if wanted and not has_manual_window and self._window_capture_unavailable():
+            log.info("Game Capture is on, but window capture is unavailable on this session. "
+                     "Recording the whole display")
+            wanted = False
+        desired_mode = (
+            "manual_window"
+            if has_manual_window
+            else (
+                "x11"
+                if gsr_window_capture_supported()
+                else getattr(self.cfg.recording, "wayland_game_capture_mode", "region")
+            )
+        )
         running = self._window_capture_task is not None and not self._window_capture_task.done()
-        if wanted and not running:
-            self._window_capture_task = asyncio.create_task(self._window_capture_loop())
-        elif not wanted and running:
+        if running and (not wanted or desired_mode != getattr(self, "_window_capture_task_mode", None)):
             self._window_capture_task.cancel()
             self._window_capture_task = None
-            self._window_capture_id = None
-            self.recorder.window_override = None
+            self._window_capture_task_mode = None
+            self._clear_window_capture_pins(keep_manual=has_manual_lock)
+            running = False
+        if wanted and not running:
+            self._window_capture_task_mode = desired_mode
+            self._window_capture_task = asyncio.create_task(self._window_capture_loop())
+        elif not wanted:
+            self._window_capture_task_mode = None
+            self._clear_window_capture_pins(keep_manual=has_manual_lock)
+
+    async def _pause_for_idle_game(self) -> None:
+        if getattr(self, "_game_idle_paused", False):
+            return
+        async with self._config_apply_lock:
+            async with self._clip_lock:
+                self._game_idle_paused = True
+                try:
+                    await self.recorder.stop()
+                except Exception:
+                    log.debug("Stopping recorder for game-idle pause failed", exc_info=True)
+                self._ready = False
+                self._broadcast_status(recording=False)
+
+    def _list_windows_for_picker(self) -> dict:
+        from . import active_window
+        windows = active_window.list_open_windows()
+        manual = getattr(self, "_manual_target", None)
+        pinned_id = manual.get("window_id") if manual and manual.get("mode") == "window" else None
+        enriched: list[dict] = []
+        for w in windows:
+            game_name = self._match_game(w)
+            enriched.append({
+                **w,
+                "is_game": bool(game_name),
+                "game_name": game_name,
+                "pinned": bool(pinned_id and w.get("window_id") == pinned_id),
+            })
+        enriched.sort(
+            key=lambda w: (
+                0 if w["pinned"] else 1,
+                0 if w["is_game"] else 1,
+                0 if not w.get("minimized") else 1,
+                str(w.get("title") or "").lower(),
+            )
+        )
+        is_wl = not gsr_window_capture_supported()
+        return {
+            "windows": enriched,
+            "capture_target": manual,
+            "is_wayland": is_wl,
+            "portal_supported": bool(is_wl and gsr_wayland_game_capture_supported("portal")),
+            "window_list_supported": bool(active_window.supported_compositor()),
+        }
+
+    async def _set_manual_capture_target(self, body: dict) -> dict:
+        from . import active_window
+        from .config import CONFIG_DIR
+
+        if not isinstance(self.recorder, GSRRecorder):
+            return {
+                "ok": False,
+                "bad_request": True,
+                "error": "Picking a specific window requires the gpu-screen-recorder backend.",
+                "capture_target": getattr(self, "_manual_target", None),
+            }
+
+        mode = str(body.get("mode") or "auto").strip().lower()
+        is_wl = not gsr_window_capture_supported()
+
+        if mode in ("auto", "clear", "none", ""):
+            was_portal = bool(self._portal_capture_active)
+            self._manual_target = None
+            self._portal_auto_suppressed = was_portal
+            self._clear_window_capture_pins(keep_manual=False)
+            async with self._config_apply_lock:
+                async with self._clip_lock:
+                    await self._restart_recorder_for_config()
+                    self._ready = True
+            self._sync_window_capture_task()
+            self._broadcast_status(recording=self._ready)
+            return {"ok": True, "capture_target": None}
+
+        if mode == "portal":
+            if not is_wl:
+                return {
+                    "ok": False,
+                    "bad_request": True,
+                    "error": "Wayland Portal picker is only available in a Wayland session.",
+                    "capture_target": getattr(self, "_manual_target", None),
+                }
+            if body.get("reset_token", True):
+                try:
+                    (CONFIG_DIR / "portal_session.token").unlink(missing_ok=True)
+                except OSError:
+                    pass
+            prev_state = (
+                self._manual_target,
+                self._window_capture_id,
+                self._window_capture_region,
+                self._window_capture_monitor,
+                self._portal_capture_active,
+            )
+            self._portal_auto_suppressed = False
+            self._clear_window_capture_pins(keep_manual=False)
+            self._manual_target = {"mode": "portal", "title": "Isolated Window (Portal)"}
+            self._portal_capture_active = True
+            self._sync_window_capture_task()
+            try:
+                async with self._config_apply_lock:
+                    async with self._clip_lock:
+                        await self._restart_recorder_for_config()
+                        self._ready = True
+            except Exception as exc:
+                (
+                    self._manual_target,
+                    self._window_capture_id,
+                    self._window_capture_region,
+                    self._window_capture_monitor,
+                    self._portal_capture_active,
+                ) = prev_state
+                if getattr(self, "recorder", None) is not None:
+                    self.recorder.window_override = self._window_capture_id
+                    self.recorder.region_override = self._window_capture_region
+                    self.recorder.game_monitor_override = self._window_capture_monitor
+                    self.recorder.portal_capture = bool(self._portal_capture_active)
+                    self.recorder.manual_window_capture = bool(
+                        self._manual_target and self._manual_target.get("mode") == "window"
+                    )
+                self._sync_window_capture_task()
+                canceled = GSR_PORTAL_CANCELED_ERROR.lower() in str(exc).lower()
+                self._broadcast_status(recording=self._ready)
+                return {
+                    "ok": False,
+                    "canceled": canceled,
+                    "error": "Window selection canceled" if canceled else str(exc),
+                    "capture_target": self._manual_target,
+                }
+            size = getattr(self.recorder, "portal_negotiated_size", None)
+            if size:
+                self._manual_target["size"] = size
+                self._manual_target["title"] = f"Isolated Window ({size})"
+            self._broadcast_status(recording=self._ready)
+            return {"ok": True, "capture_target": self._manual_target}
+
+        if mode == "monitor":
+            display = str(body.get("display") or "").strip()
+            if not display:
+                return {"ok": False, "bad_request": True, "error": "display is required"}
+            self._clear_window_capture_pins(keep_manual=False)
+            self._manual_target = {"mode": "monitor", "display": display, "title": display}
+            self._window_capture_monitor = display
+            self._sync_window_capture_task()
+            async with self._config_apply_lock:
+                async with self._clip_lock:
+                    await self._restart_recorder_for_config()
+                    self._ready = True
+            self._broadcast_status(recording=self._ready)
+            return {"ok": True, "capture_target": self._manual_target}
+
+        if mode == "window":
+            wid = str(body.get("window_id") or "").strip()
+            if not wid:
+                return {"ok": False, "bad_request": True, "error": "window_id is required"}
+            title = str(body.get("title") or wid).strip()[:160]
+            cls = str(body.get("class") or "").strip()[:80]
+            self._clear_window_capture_pins(keep_manual=False)
+
+            if is_wl:
+                rect = await asyncio.to_thread(active_window.get_window_rect, wid)
+                if rect is None and all(k in body for k in ("x", "y", "w", "h")):
+                    try:
+                        bx, by, bw, bh = int(body["x"]), int(body["y"]), int(body["w"]), int(body["h"])
+                        if bw >= 2 and bh >= 2:
+                            rect = (bx, by, bw, bh)
+                    except (TypeError, ValueError):
+                        rect = None
+                if rect is None:
+                    return {
+                        "ok": False,
+                        "error": "Could not read window geometry — is that window still open?",
+                        "capture_target": None,
+                    }
+                target_mon, phys_rect = await asyncio.to_thread(
+                    active_window.resolve_wayland_capture_target, rect
+                )
+                self._window_capture_id = wid
+                self._window_capture_monitor = target_mon
+                self._window_capture_region = None if target_mon else phys_rect
+                self._manual_target = {
+                    "mode": "window",
+                    "window_id": wid,
+                    "title": title,
+                    "class": cls,
+                    "monitor": target_mon,
+                    "region": list(phys_rect) if not target_mon else None,
+                }
+            else:
+                self._window_capture_id = wid
+                self._manual_target = {
+                    "mode": "window",
+                    "window_id": wid,
+                    "title": title,
+                    "class": cls,
+                }
+
+            try:
+                async with self._config_apply_lock:
+                    async with self._clip_lock:
+                        await self._restart_recorder_for_config()
+                        self._ready = True
+            except Exception as exc:
+                self._clear_window_capture_pins(keep_manual=False)
+                self._broadcast_status(recording=self._ready)
+                return {"ok": False, "error": str(exc), "capture_target": None}
+
+            self._sync_window_capture_task()
+            self._broadcast_status(recording=self._ready)
+            return {"ok": True, "capture_target": self._manual_target}
+
+        return {"ok": False, "bad_request": True, "error": f"Unknown capture mode: {mode}"}
 
     async def _window_capture_loop(self) -> None:
-        from .active_window import get_active_window, get_window_geometry
+        from .active_window import (
+            get_active_window,
+            get_window_geometry,
+            get_window_rect,
+            resolve_wayland_capture_target,
+        )
 
+        is_wayland = not gsr_window_capture_supported()
+        wmode = getattr(self.cfg.recording, "wayland_game_capture_mode", "region")
+
+        # ── Manual Window Lock Mode (stays strictly locked to user's chosen window) ─
+        if getattr(self, "_manual_target", None) and self._manual_target.get("mode") == "window":
+            pending_release = False
+            try:
+                while True:
+                    await asyncio.sleep(WINDOW_CAPTURE_INTERVAL)
+                    manual = getattr(self, "_manual_target", None)
+                    if not manual or manual.get("mode") != "window":
+                        return
+                    if self._session_active or (self._clip_task and not self._clip_task.done()):
+                        continue
+                    wid = str(manual.get("window_id") or "")
+                    if not wid:
+                        return
+                    if is_wayland:
+                        rect = await asyncio.to_thread(get_window_rect, wid)
+                        if rect is not None:
+                            pending_release = False
+                            target_mon, phys_rect = await asyncio.to_thread(resolve_wayland_capture_target, rect)
+                            target_region = None if target_mon else phys_rect
+                            moved = (
+                                target_mon != self._window_capture_monitor
+                                or (
+                                    target_region != self._window_capture_region
+                                    and not (
+                                        target_region is not None
+                                        and self._window_capture_region is not None
+                                        and all(
+                                            abs(a - b) <= 8
+                                            for a, b in zip(target_region, self._window_capture_region)
+                                        )
+                                    )
+                                )
+                            )
+                            if moved:
+                                self._window_capture_monitor = target_mon
+                                self._window_capture_region = target_region
+                                manual["monitor"] = target_mon
+                                manual["region"] = list(phys_rect) if not target_mon else None
+                                async with self._config_apply_lock:
+                                    async with self._clip_lock:
+                                        try:
+                                            await self._restart_recorder_for_config()
+                                        except Exception as exc:
+                                            log.warning("Could not update pinned window geometry: %s", exc)
+                            continue
+                    else:
+                        still_open = await asyncio.to_thread(get_window_geometry, wid)
+                        if still_open:
+                            pending_release = False
+                            continue
+                    if not pending_release:
+                        pending_release = True
+                        continue
+                    log.info("Manually pinned window %r closed; returning to default capture", manual.get("title"))
+                    self._clear_window_capture_pins(keep_manual=False)
+                    async with self._config_apply_lock:
+                        async with self._clip_lock:
+                            try:
+                                await self._restart_recorder_for_config()
+                            except Exception as exc:
+                                log.warning("Could not restore capture after pinned window closed: %s", exc)
+                    self._broadcast_status(recording=self._ready)
+                    self._sync_window_capture_task()
+                    return
+            except asyncio.CancelledError:
+                pass
+            return
+
+        # ── Wayland Portal Mode (true isolated window via xdg-desktop-portal) ─
+        if is_wayland and wmode == "portal":
+            try:
+                if getattr(self, "_portal_auto_suppressed", False):
+                    return
+                if not getattr(self, "_portal_capture_active", False):
+                    log.info("Starting Wayland Portal Game Capture (xdg-desktop-portal)")
+                    self._window_capture_id = None
+                    self._window_capture_region = None
+                    self._window_capture_monitor = None
+                    self._portal_capture_active = True
+                    async with self._config_apply_lock:
+                        async with self._clip_lock:
+                            try:
+                                await self._restart_recorder_for_config()
+                            except Exception as exc:
+                                self._portal_capture_active = False
+                                if GSR_PORTAL_CANCELED_ERROR.lower() in str(exc).lower():
+                                    self._portal_auto_suppressed = True
+                                    log.info("Wayland Portal Game Capture canceled by user; keeping display capture")
+                                else:
+                                    log.warning("Wayland Portal Game Capture failed: %s", exc)
+                                self._broadcast_status(recording=self._ready)
+                                return
+                    self._broadcast_status(recording=self._ready)
+                while True:
+                    await asyncio.sleep(WINDOW_CAPTURE_INTERVAL)
+            except asyncio.CancelledError:
+                pass
+            return
+
+        # ── Wayland Auto Game-Region / Fullscreen Monitor Mode (kdotool/Hyprland/Sway) ─
+        if is_wayland and wmode == "region":
+            pending_switch: Optional[str] = None
+            pending_release = False
+            try:
+                first = True
+                while True:
+                    if first:
+                        first = False
+                    else:
+                        await asyncio.sleep(WINDOW_CAPTURE_INTERVAL)
+                    if getattr(self, "_manual_target", None) and self._manual_target.get("mode") != "window":
+                        return
+                    if self._session_active or (self._clip_task and not self._clip_task.done()):
+                        continue
+                    try:
+                        win = await asyncio.to_thread(get_active_window)
+                    except Exception:
+                        log.debug("Active window detection failed", exc_info=True)
+                        continue
+                    game = self._match_game(win) if win else None
+                    if game:
+                        pending_release = False
+                        current = win.get("window_id")
+                        if not current or current in self._window_capture_failed:
+                            pending_switch = None
+                            continue
+                        rect = await asyncio.to_thread(get_window_rect, current)
+                        if not rect:
+                            continue
+                        target_mon, phys_rect = await asyncio.to_thread(resolve_wayland_capture_target, rect)
+                        target_region = None if target_mon else phys_rect
+                        if (
+                            current == self._window_capture_id
+                            and target_mon == self._window_capture_monitor
+                            and not self._game_idle_paused
+                            and (
+                                target_region == self._window_capture_region
+                                or (
+                                    target_region is not None
+                                    and self._window_capture_region is not None
+                                    and all(
+                                        abs(a - b) <= 8
+                                        for a, b in zip(target_region, self._window_capture_region)
+                                    )
+                                )
+                            )
+                        ):
+                            pending_switch = None
+                            continue
+                        if self._window_capture_id and current != self._window_capture_id and current != pending_switch:
+                            pending_switch = current
+                            continue
+                        pending_switch = None
+                        log.info(
+                            "%s is focused on Wayland; pinning capture to %s",
+                            game,
+                            target_mon if target_mon else f"region {target_region}",
+                        )
+                        prev = (
+                            self._window_capture_id,
+                            self._window_capture_monitor,
+                            self._window_capture_region,
+                            self._game_idle_paused,
+                        )
+                        self._window_capture_id = current
+                        self._window_capture_monitor = target_mon
+                        self._window_capture_region = target_region
+                        self._game_idle_paused = False
+                        async with self._config_apply_lock:
+                            async with self._clip_lock:
+                                try:
+                                    await self._restart_recorder_for_config()
+                                    self._ready = True
+                                    self._broadcast_status(recording=True)
+                                except Exception as exc:
+                                    (
+                                        self._window_capture_id,
+                                        self._window_capture_monitor,
+                                        self._window_capture_region,
+                                        self._game_idle_paused,
+                                    ) = prev
+                                    self._window_capture_failed.add(current)
+                                    log.warning("Could not pin Wayland capture to %s: %s", game, exc)
+                        continue
+
+                    pending_switch = None
+                    if not self._window_capture_id:
+                        if getattr(self.cfg.recording, "game_only_pause", False) and not self._game_idle_paused:
+                            log.info("No game active; pausing replay buffer (game_only_pause)")
+                            await self._pause_for_idle_game()
+                        continue
+                    try:
+                        still_open = await asyncio.to_thread(get_window_rect, self._window_capture_id)
+                    except Exception:
+                        log.debug("Pinned Wayland window liveness check failed", exc_info=True)
+                        continue
+                    if still_open:
+                        pending_release = False
+                        continue
+                    if not pending_release:
+                        pending_release = True
+                        continue
+                    pending_release = False
+                    log.info("Pinned Wayland game window closed; releasing pin")
+                    prev = (self._window_capture_id, self._window_capture_monitor, self._window_capture_region)
+                    self._window_capture_id = None
+                    self._window_capture_monitor = None
+                    self._window_capture_region = None
+                    if getattr(self.cfg.recording, "game_only_pause", False):
+                        await self._pause_for_idle_game()
+                        continue
+                    async with self._config_apply_lock:
+                        async with self._clip_lock:
+                            try:
+                                await self._restart_recorder_for_config()
+                            except Exception as exc:
+                                self._window_capture_id, self._window_capture_monitor, self._window_capture_region = prev
+                                log.warning("Could not release Wayland capture pin: %s", exc)
+            except asyncio.CancelledError:
+                pass
+            return
+
+        # ── X11 Native Window-ID Mode ────────────────────────────────────────
         # Candidate window id for swapping an active pin, held for one tick
         # before it's acted on. None means no swap is pending.
         pending_switch: Optional[str] = None
@@ -924,6 +1508,7 @@ class ViceDaemon:
                     log.info("%s is focused; pinning capture to its window", game)
                     previous = self._window_capture_id
                     self._window_capture_id = current
+                    self._game_idle_paused = False
                     async with self._config_apply_lock:
                         async with self._clip_lock:
                             try:
@@ -945,6 +1530,8 @@ class ViceDaemon:
                 # of after (the watchdog would otherwise catch a hard crash).
                 pending_switch = None
                 if not self._window_capture_id:
+                    if getattr(self.cfg.recording, "game_only_pause", False) and not self._game_idle_paused:
+                        await self._pause_for_idle_game()
                     continue
                 try:
                     still_open = await asyncio.to_thread(get_window_geometry, self._window_capture_id)
@@ -964,6 +1551,9 @@ class ViceDaemon:
                 log.info("Pinned game window closed; releasing pin, capturing full display")
                 previous = self._window_capture_id
                 self._window_capture_id = None
+                if getattr(self.cfg.recording, "game_only_pause", False):
+                    await self._pause_for_idle_game()
+                    continue
                 async with self._config_apply_lock:
                     async with self._clip_lock:
                         try:
@@ -1086,24 +1676,70 @@ class ViceDaemon:
 
             self.hotkeys.on(overlay_key, _toggle_overlay)
 
+        mic_mute_key = normalize_combo((getattr(self.cfg.hotkeys, "mic_mute", None) or "").strip())
+        if mic_mute_key:
+            async def _mic_mute() -> None:
+                await self._toggle_mic_mute()
+
+            self.hotkeys.on(mic_mute_key, _mic_mute)
+
+        mic_ptt_key = normalize_combo((getattr(self.cfg.hotkeys, "mic_ptt", None) or "").strip())
+        if mic_ptt_key and getattr(self.cfg.recording, "mic_push_to_talk", False):
+            async def _ptt_down() -> None:
+                await self._toggle_mic_mute(False, silent=True)
+
+            async def _ptt_up() -> None:
+                await self._toggle_mic_mute(True, silent=True)
+
+            self.hotkeys.on_hold(mic_ptt_key, _ptt_down, _ptt_up)
+
+        bookmark_key = normalize_combo((getattr(self.cfg.hotkeys, "bookmark", None) or "").strip())
+        if bookmark_key:
+            async def _bookmark() -> None:
+                if await self._hotkeys_suppressed():
+                    return
+                await self._handle_clip_hotkey()
+
+            self.hotkeys.on(bookmark_key, _bookmark)
+
     async def _apply_live_config(self) -> None:
         """Apply config changes and restart recorder when recording settings changed."""
         async with self._config_apply_lock:
             self._bind_hotkeys()
-            # Before the restart check, so turning follow-the-pointer off drops
-            # the override and the recorder goes back to the saved display.
+            # Sync PipeWire multi-track virtual sinks BEFORE restarting recorder.
+            await self._sync_pipewire_layers()
+            # Allow re-trying Game Capture after the user changes its settings.
+            self._window_capture_refused = None
+            self._window_capture_failed.clear()
+            if self.cfg.recording.window_capture:
+                self._portal_auto_suppressed = False
+            if not (self.cfg.recording.window_capture and self.cfg.recording.game_only_pause):
+                self._game_idle_paused = False
+            # Cancel any stale auto-capture loop and clear auto pins BEFORE
+            # restarting so _window_capture_loop never races with the restart
+            # below and triggers a double GSR restart.
             self._sync_follow_mouse_task()
-            self._sync_window_capture_task()
+            has_manual = bool(getattr(self, "_manual_target", None))
+            if self._window_capture_task is not None and not self._window_capture_task.done():
+                self._window_capture_task.cancel()
+                self._window_capture_task = None
+                self._window_capture_task_mode = None
+            if not self.cfg.recording.window_capture and not has_manual:
+                self._clear_window_capture_pins(keep_manual=False)
 
             async with self._clip_lock:
                 if self._recording_signature() != self._recording_sig:
                     await self._restart_recorder_for_config()
-                    self._sync_window_capture_task()  # backend may have changed
+
+            # Start/sync the window-capture task AFTER the single restart.
+            self._sync_window_capture_task()
 
             await self._sync_discord_presence_task()
             await self._sync_key_overlay()
             if self.voice:
                 await self.voice.sync(self.cfg.voice, self.cfg.recording.microphone_source)
+            await self._sync_autoclip()
+            await self._sync_hud()
 
             if self.share:
                 await self.share.broadcast({
@@ -1118,6 +1754,15 @@ class ViceDaemon:
                     "cpu_fallback": bool(getattr(self.recorder, "cpu_fallback", False)),
                     "cpu_fallback_reason": getattr(self.recorder, "cpu_fallback_reason", None),
                     "codec_fallback": bool(getattr(self.recorder, "codec_fallback", False)),
+                    "window_capture_unavailable": self._window_capture_unavailable(),
+                    "wayland_game_capture_mode": getattr(self.cfg.recording, "wayland_game_capture_mode", "region"),
+                    "capture_target": getattr(self, "_manual_target", None),
+                    "window_capture_wayland": bool(
+                        not gsr_window_capture_supported()
+                        and gsr_wayland_game_capture_supported(
+                            getattr(self.cfg.recording, "wayland_game_capture_mode", "region")
+                        )
+                    ),
                 })
 
     # ── Discord Rich Presence ────────────────────────────────────────────
@@ -1489,6 +2134,179 @@ class ViceDaemon:
         if self.share:
             await self.share.refresh_clip(path.stem)
 
+    # ── PipeWire Audio Layering, Mic Mute, Auto-Clip, HUD & Storage Quota ────
+
+    async def _sync_pipewire_layers(self) -> None:
+        rec = self.cfg.recording
+        layers = list(rec.audio_layers) if rec.audio_layers else pipewire.default_audio_layers()
+        # In "auto" and "gsr_native" modes, gpu-screen-recorder isolates PipeWire apps
+        # directly (app: / app-inverse:) with ZERO virtual Output Devices in KDE/GNOME.
+        # Virtual sinks are opt-in via audio_layering_mode == "pipewire".
+        want_pw = (
+            bool(rec.audio_layering_enabled)
+            and rec.audio_layering_mode == "pipewire"
+            and await asyncio.to_thread(pipewire.is_pipewire_running)
+        )
+        if want_pw:
+            started = await self.pw_router.start(
+                layers,
+                exclude_clip_sounds=bool(rec.exclude_clip_sounds),
+            )
+            if started:
+                set_active_virtual_sinks(self.pw_router.active_layer_sinks())
+                audio.set_sfx_playback_device(self.pw_router.sfx_playback_device())
+                return
+        await self.pw_router.stop()
+        await asyncio.to_thread(pipewire.cleanup_stale_virtual_layers, force=True)
+        set_active_virtual_sinks({})
+        audio.set_sfx_playback_device(None)
+
+    def _get_audio_tray(self) -> dict:
+        rec = self.cfg.recording
+        layers = list(rec.audio_layers) if rec.audio_layers else pipewire.default_audio_layers()
+        state = pipewire.discover_audio_state()
+        return {
+            "enabled": bool(rec.audio_layering_enabled),
+            "mode": rec.audio_layering_mode,
+            "exclude_clip_sounds": bool(rec.exclude_clip_sounds),
+            "mix_first": bool(rec.audio_tracks_mix_first),
+            "mic_muted": bool(rec.mic_muted),
+            "mic_noise_gate": bool(rec.mic_noise_gate),
+            "mic_noise_gate_threshold_db": float(rec.mic_noise_gate_threshold_db),
+            "mic_highpass": bool(rec.mic_highpass),
+            "mic_normalize": bool(rec.mic_normalize),
+            "mic_push_to_talk": bool(rec.mic_push_to_talk),
+            "mic_mono": bool(rec.microphone_mono),
+            "layers": layers,
+            "presets": {
+                k: {
+                    "name": v.get("name") or v.get("label") or k,
+                    "description": v.get("description", ""),
+                }
+                for k, v in pipewire.AUDIO_LAYER_PRESETS.items()
+            },
+            "pipewire": state,
+            "active_virtual_sinks": self.pw_router.active_layer_sinks(),
+            "router_active": self.pw_router.active,
+        }
+
+    async def _apply_audio_preset(self, preset_id: str) -> dict:
+        patch = pipewire.build_preset_layers(preset_id)
+        if not patch:
+            return {"ok": False, "error": "unknown audio preset"}
+        rec = self.cfg.recording
+        rec.audio_layering_enabled = bool(patch["audio_layering_enabled"])
+        rec.audio_tracks_mix_first = bool(patch["audio_tracks_mix_first"])
+        rec.exclude_clip_sounds = bool(patch["exclude_clip_sounds"])
+        rec.capture_audio = bool(patch["capture_audio"])
+        rec.capture_microphone = bool(patch["capture_microphone"])
+        rec.audio_layers = list(patch["audio_layers"])
+        save_config(self.cfg)
+        await self._apply_live_config()
+        return {"ok": True, "preset": preset_id, "layers": rec.audio_layers}
+
+    async def _toggle_mic_mute(self, desired: Optional[bool] = None, *, silent: bool = False) -> bool:
+        rec = self.cfg.recording
+        new_val = (not rec.mic_muted) if desired is None else bool(desired)
+        if new_val == rec.mic_muted and silent:
+            return new_val
+        rec.mic_muted = new_val
+        source = (
+            rec.microphone_source
+            if rec.microphone_source not in ("", "default_input")
+            else "@DEFAULT_SOURCE@"
+        )
+        await asyncio.to_thread(pipewire.set_source_mute, source, new_val)
+        if not silent:
+            if new_val:
+                audio.play_mic_muted(self.cfg.notifications.sound_volume,
+                                     self.cfg.notifications.sound_pack)
+            else:
+                audio.play_mic_unmuted(self.cfg.notifications.sound_volume,
+                                       self.cfg.notifications.sound_pack)
+        if hasattr(self, "hud"):
+            self._push_hud_status()
+            if not silent:
+                self.hud.toast("Mic Muted" if new_val else "Mic Live",
+                               "#ef4444" if new_val else "#22c55e")
+        if self.share:
+            await self.share.broadcast({"type": "mic_muted", "mic_muted": new_val})
+            self._broadcast_status(recording=self._ready)
+        return new_val
+
+    async def _route_audio_apps_now(self) -> int:
+        return await asyncio.to_thread(self.pw_router.route_active_apps)
+
+    async def _sync_autoclip(self) -> None:
+        if not hasattr(self, "autoclip"):
+            return
+        ac = getattr(self.cfg, "autoclip", None)
+        if ac is None:
+            return
+        await self.autoclip.sync(ac, mic_source=self.cfg.recording.microphone_source)
+
+    async def _handle_autoclip_trigger(self, duration: Optional[int], source: str, reason: str) -> None:
+        click.echo(f"[Vice] Auto-Clip triggered ({source}): {reason}", err=True)
+        audio.play_autoclip(self.cfg.notifications.sound_volume,
+                            pack=self.cfg.notifications.sound_pack)
+        if hasattr(self, "hud"):
+            self.hud.toast(f"Auto-Clip: {reason}", "accent")
+        if self.share:
+            await self.share.broadcast({
+                "type": "autoclip_triggered",
+                "event": {"source": source, "reason": reason, "duration": duration},
+            })
+        dur = duration or getattr(self.cfg.autoclip, "clip_duration", 25) or 25
+        await self._handle_clip_hotkey(int(dur))
+
+    def _hud_layer_dots(self) -> list[str]:
+        rec = self.cfg.recording
+        if not rec.audio_layering_enabled:
+            return []
+        layers = rec.audio_layers or pipewire.default_audio_layers()
+        return [str(l.get("color", "#60a5fa")) for l in layers if l.get("enabled", True)]
+
+    def _hud_runtime_state(self) -> dict:
+        return {
+            "recording": self._ready,
+            "session": self._session_active,
+            "session_elapsed": self.recorder.session_elapsed() if self._session_active else 0.0,
+            "mic_muted": bool(self.cfg.recording.mic_muted),
+            "layers": self._hud_layer_dots(),
+        }
+
+    def _push_hud_status(self) -> None:
+        if not hasattr(self, "hud"):
+            return
+        self.hud.push_state(self._hud_runtime_state())
+
+    async def _sync_hud(self) -> None:
+        if not hasattr(self, "hud"):
+            return
+        hud_cfg = getattr(self.cfg, "hud", None)
+        if hud_cfg is None:
+            return
+        await self.hud.sync(
+            hud_cfg,
+            self.cfg.sharing.embed_color or "#3b82f6",
+            self._hud_runtime_state(),
+        )
+
+    def _on_hud_state(self) -> None:
+        if self.share and hasattr(self, "hud"):
+            asyncio.create_task(self.share.broadcast({"type": "hud_state", **self.hud.state()}))
+
+    async def _run_storage_quota_async(self) -> None:
+        st = getattr(self.cfg, "storage", None)
+        if not st or not st.auto_cleanup_enabled or not self.share:
+            return
+        await enforce_storage_quota(
+            dict(self.share._clips),
+            st,
+            self.share.clip_meta,
+            self.share._delete_clip_internal,
+        )
+
     def _get_status(self) -> dict:
         return {
             "ready":          self._ready,
@@ -1502,17 +2320,39 @@ class ViceDaemon:
             "session_active":   self._session_active,
             "clip_key":         self.cfg.hotkeys.clip,
             "hotkeys_available": self.hotkeys_available,
+            "audio_layering_enabled": bool(self.cfg.recording.audio_layering_enabled),
+            "audio_router_active": bool(getattr(self, "pw_router", None) and self.pw_router.active),
+            "mic_muted":        bool(self.cfg.recording.mic_muted),
             "disk":             self._disk_stats(),
             # None unless a newer release is known, so a UI opened long after
             # the check still learns about it.
             "update":           self._update,
             "key_overlay":      self.key_overlay.state() if hasattr(self, "key_overlay") else None,
+            "hud":              self.hud.state() if hasattr(self, "hud") else None,
+            "autoclip":         {
+                **self.autoclip.state(),
+                "gsi_endpoint": f"http://127.0.0.1:{self.cfg.sharing.port}/api/gsi",
+            } if hasattr(self, "autoclip") else None,
             "voice":            self.voice.state() if hasattr(self, "voice") and self.voice else None,
             # Which gpu-screen-recorder runs, and whether the Flatpak one is
             # there to choose in Settings.
             "gsr":              {"source": gsr_source(), "flatpak": gsr_flatpak_installed()},
-            # Game Capture pins a window, which GSR only does on X11.
+            # Game Capture pins a window on X11, or uses region/monitor/portal on Wayland.
             "window_capture_unavailable": self._window_capture_unavailable(),
+            "window_capture_wayland": bool(
+                not gsr_window_capture_supported()
+                and gsr_wayland_game_capture_supported(
+                    getattr(self.cfg.recording, "wayland_game_capture_mode", "region")
+                )
+            ),
+            "wayland_game_capture_mode": getattr(self.cfg.recording, "wayland_game_capture_mode", "region"),
+            "window_capture_active": bool(
+                getattr(self, "_window_capture_id", None)
+                or getattr(self, "_portal_capture_active", False)
+                or getattr(self, "_manual_target", None)
+            ),
+            "capture_target":   getattr(self, "_manual_target", None),
+            "game_idle_paused": bool(getattr(self, "_game_idle_paused", False)),
             "platform":         detect_platform(_install_method),
         }
 
@@ -1572,6 +2412,16 @@ class ViceDaemon:
                 await self.voice.stop()
             except Exception:
                 log.exception("Stopping voice clipping failed")
+        if hasattr(self, "autoclip") and self.autoclip:
+            try:
+                await self.autoclip.stop()
+            except Exception:
+                log.exception("Stopping auto-clipping failed")
+        if hasattr(self, "hud") and self.hud:
+            try:
+                await self.hud.stop()
+            except Exception:
+                log.exception("Stopping HUD overlay failed")
         if self._watchdog_task and not self._watchdog_task.done():
             self._watchdog_task.cancel()
             try:
@@ -1629,6 +2479,14 @@ class ViceDaemon:
             await self.recorder.stop()
         except Exception as exc:
             log.error("Recorder stop failed during shutdown: %s", exc)
+
+        if hasattr(self, "pw_router") and self.pw_router:
+            try:
+                await self.pw_router.stop()
+                set_active_virtual_sinks({})
+                audio.set_sfx_playback_device(None)
+            except Exception as exc:
+                log.warning("PipeWire layer router stop failed during shutdown: %s", exc)
 
         try:
             await self.hotkeys.stop()
@@ -1829,6 +2687,9 @@ class ViceDaemon:
                                  self.cfg.notifications.session_start_sound,
                                  self.cfg.notifications.sound_pack)
         click.echo(f"[Vice] Session recording started → {path}", err=True)
+        self._push_hud_status()
+        if hasattr(self, "hud"):
+            self.hud.toast("Session Recording Started", "#ef4444")
         if self.share:
             asyncio.create_task(
                 self.share.broadcast({
@@ -1867,6 +2728,9 @@ class ViceDaemon:
                 )
             self._session_highlights = []
 
+        self._push_hud_status()
+        if hasattr(self, "hud") and path:
+            self.hud.toast(f"Session Saved: {path.stem}", "#22c55e")
         if self.share:
             asyncio.create_task(
                 self.share.broadcast({
@@ -2180,6 +3044,8 @@ def _doctor_audio_lines(cfg) -> list[str]:
         f"(source {rc.gsr_audio_source or 'default_output'}, volume {rc.desktop_volume})",
         f"  Microphone: {'on' if rc.capture_microphone else 'off'} "
         f"(source {rc.microphone_source or 'default_input'}, volume {rc.microphone_volume})",
+        f"  Audio Layering: {'ON' if rc.audio_layering_enabled else 'off'} "
+        f"(mode {rc.audio_layering_mode}, exclude clip SFX: {'yes' if rc.exclude_clip_sounds else 'no'})",
         f"  Separate tracks: {list(rc.audio_tracks) or 'none'}"
         f"{' with a combined track first' if rc.audio_tracks and rc.audio_tracks_mix_first else ''}",
         f"  Recorder audio arguments: {' '.join(_gsr_audio_args(rc)) or '(none)'}",
@@ -2527,9 +3393,13 @@ def doctor() -> None:
     click.echo("")
 
     click.echo("Dependencies")
-    for tool in ("gpu-screen-recorder", "wf-recorder", "ffmpeg", "xdg-open", "systemctl",
-                 "xdotool", "xprop", "wmctrl"):
+    for tool in ("gpu-screen-recorder", "wf-recorder", "ffmpeg", "pactl", "pw-dump",
+                 "wpctl", "kscreen-doctor", "kdotool", "wl-copy", "cloudflared",
+                 "xdg-open", "systemctl", "xdotool", "xprop", "wmctrl"):
         click.echo(f"  {tool}: {shutil.which(tool) or '(not found)'}")
+    click.echo(f"  PipeWire / PulseAudio ready: {'yes' if pipewire.is_pipewire_running() else 'no'}")
+    if detect_platform(_install_method).get("os_id") == "cachyos":
+        click.echo("  CachyOS profile: detected (official CachyOS repos ship gpu-screen-recorder & cloudflared)")
     from .recorder import GSR_FLATPAK_APP, set_gsr_source
     set_gsr_source(cfg.recording.gsr_source)
     click.echo(f"  gpu-screen-recorder Flatpak ({GSR_FLATPAK_APP}): "
@@ -2567,6 +3437,39 @@ def doctor() -> None:
             click.echo(f"  {line}")
     else:
         click.echo("  (no log output yet)")
+
+
+@cli.command("audio-status")
+def audio_status() -> None:
+    """Inspect PipeWire audio devices, running apps, and Vice layer routing."""
+    state = pipewire.discover_audio_state()
+    click.echo(f"PipeWire / pactl available : {state['available']}")
+    click.echo(f"Default hardware sink      : {state['default_sink'] or '(none)'}")
+    click.echo(f"Default microphone         : {state['default_mic'] or '(none)'}")
+    click.echo(f"\nHardware outputs ({len(state['sinks'])}):")
+    for s in state["sinks"]:
+        mark = "*" if s["is_default"] else " "
+        click.echo(f"  {mark} {s['description']} [{s['name']}]")
+    click.echo(f"\nMicrophones ({len(state['mics'])}):")
+    for m in state["mics"]:
+        mark = "*" if m["is_default"] else " "
+        muted = " (MUTED)" if m["muted"] else ""
+        click.echo(f"  {mark} {m['description']}{muted} [{m['name']}]")
+    click.echo(f"\nActive audio apps ({len(state['apps'])}):")
+    if not state["apps"]:
+        click.echo("  (no active playback streams right now)")
+    for a in state["apps"]:
+        click.echo(f"  #{a['index']} {a['name']} (binary={a['binary'] or '?'}) -> layer={a['category']}")
+
+
+@cli.command("pipewire-reset")
+def pipewire_reset() -> None:
+    """Clean up any leftover Vice virtual PipeWire audio layer sinks."""
+    reaped = pipewire.cleanup_stale_virtual_layers(force=True)
+    if reaped:
+        click.echo(f"Cleaned up {reaped} leftover Vice PipeWire module(s).")
+    else:
+        click.echo("No leftover Vice PipeWire modules found.")
 
 
 @cli.command("config")

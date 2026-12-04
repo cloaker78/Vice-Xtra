@@ -26,12 +26,38 @@ import {
   IconSettings,
 } from './Icons';
 
+function IconAudioMixer({size = 17}: {size?: number}) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true">
+      <line x1="4" y1="21" x2="4" y2="14" />
+      <line x1="4" y1="10" x2="4" y2="3" />
+      <line x1="12" y1="21" x2="12" y2="12" />
+      <line x1="12" y1="8" x2="12" y2="3" />
+      <line x1="20" y1="21" x2="20" y2="16" />
+      <line x1="20" y1="12" x2="20" y2="3" />
+      <line x1="2" y1="14" x2="6" y2="14" />
+      <line x1="10" y1="8" x2="14" y2="8" />
+      <line x1="18" y1="16" x2="22" y2="16" />
+    </svg>
+  );
+}
+
 // Keys rather than text: this is module level, so a t() call here would be
 // resolved once at import time, before initLocale has picked the locale.
 const NAV: {view: ViewName; labelKey: string; Icon: typeof IconHome}[] = [
   {view: 'home', labelKey: 'nav.home', Icon: IconHome},
   {view: 'clips', labelKey: 'nav.allClips', Icon: IconClips},
   {view: 'images', labelKey: 'nav.images', Icon: IconImages},
+  {view: 'audio', labelKey: 'nav.audioTray', Icon: IconAudioMixer},
   {view: 'editor', labelKey: 'nav.editor', Icon: IconEditor},
   {view: 'settings', labelKey: 'nav.settings', Icon: IconSettings},
   {view: 'about', labelKey: 'nav.about', Icon: IconAbout},

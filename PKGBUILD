@@ -32,13 +32,16 @@ depends=(
     'xdotool'
     'xorg-xprop'
     'wmctrl'
+    'pipewire-pulse'
+    'wireplumber'
 )
 optdepends=(
     'wf-recorder: Wayland fallback recording backend'
-    'kdotool: game detection on KDE Plasma Wayland'
-    'python-gobject: keyboard overlay'
-    'python-cairo: keyboard overlay'
-    'gtk-layer-shell: keyboard overlay on Wayland'
+    'kdotool: native Wayland game detection on KDE Plasma (CachyOS/Arch)'
+    'v4l-utils: webcam/facecam discovery'
+    'python-gobject: keyboard overlay and in-game HUD'
+    'python-cairo: keyboard overlay and in-game HUD'
+    'gtk-layer-shell: Wayland HUD & keyboard overlay'
     'python-vosk-git: voice clipping'
 )
 makedepends=(

@@ -1,4 +1,18 @@
-import type {Clip, Config, Highlight, Image, Playlist, Status} from './types';
+import type {
+  AudioLayer,
+  AudioLibraryAsset,
+  AudioTrayState,
+  AutoClipStatus,
+  CaptureTarget,
+  Clip,
+  Config,
+  Highlight,
+  Image,
+  OpenWindowsResponse,
+  Playlist,
+  Status,
+  WebcamDevice,
+} from './types';
 
 /**
  * The daemon's local HTTP API. Every call is same-origin: the public server
@@ -181,6 +195,91 @@ export const api = {
   saveEditorProject: (project: unknown) => post<unknown>('/api/editor/project', project),
   startExport: (body: unknown) => post<{job_id: string}>('/api/editor/export', body),
   cancelExport: (jobId: string) => post<void>(`/api/editor/export/${enc(jobId)}/cancel`),
+
+  // Audio Tray & Multi-Track Layering
+  audioTray: () => request<AudioTrayState>('/api/audio/tray'),
+  applyAudioPreset: (presetId: string) =>
+    post<{ok: boolean; preset: string; layers: AudioLayer[]; error?: string}>(
+      `/api/audio/preset/${enc(presetId)}`,
+    ),
+  toggleMicMute: (muted?: boolean) =>
+    post<{ok: boolean; mic_muted: boolean}>('/api/audio/mic-mute', muted === undefined ? {} : {muted}),
+  audioLevels: () =>
+    request<{levels: Record<string, {db: number; level: number}>; mic_muted: boolean}>('/api/audio/levels'),
+  routeAudioApps: () => post<{ok: boolean; routed?: number; error?: string}>('/api/audio/route-now'),
+
+  // Waveforms, Multi-Track Remix, Favorites, Tags, GIF, Webhook, Batch
+  clipWaveform: (slug: string, index: number, buckets = 160) =>
+    request<{slug: string; index: number; buckets: number; peaks: number[]}>(
+      `/api/clips/${enc(slug)}/waveform/${index}?buckets=${buckets}`,
+    ),
+  remixClip: (
+    slug: string,
+    body: {
+      tracks: Array<{index: number; volume: number; muted: boolean}>;
+      copy?: boolean;
+      flatten?: boolean;
+      save_state_only?: boolean;
+    },
+  ) => post<{ok: boolean; slug?: string; copy?: boolean; error?: string}>(`/api/clips/${enc(slug)}/remix`, body),
+  setClipFavorite: (slug: string, favorite?: boolean) =>
+    post<{ok: boolean; slug: string; favorite: boolean}>(
+      `/api/clips/${enc(slug)}/favorite`,
+      favorite === undefined ? {} : {favorite},
+    ),
+  setClipTags: (slug: string, body: {tags?: string[]; notes?: string}) =>
+    post<{ok: boolean; slug: string; tags: string[]; notes: string}>(`/api/clips/${enc(slug)}/tags`, body),
+  exportClipGif: (slug: string, body: {start?: number; end?: number; fps?: number; width?: number} = {}) =>
+    post<{ok: boolean; path?: string; name?: string; size?: number; error?: string}>(
+      `/api/clips/${enc(slug)}/gif`,
+      body,
+    ),
+  sendClipWebhook: (slug: string, body: {webhook_url?: string; message?: string} = {}) =>
+    post<{ok: boolean; status?: number; error?: string}>(`/api/clips/${enc(slug)}/webhook`, body),
+  batchClips: (body: {action: 'delete' | 'favorite' | 'unfavorite' | 'add_playlist'; slugs: string[]; playlist_id?: string}) =>
+    post<{ok: boolean; action: string; count: number; slugs: string[]; error?: string}>('/api/clips/batch', body),
+
+  // External Audio Library (for Editor)
+  audioLibrary: async () => (await request<{assets: AudioLibraryAsset[]}>('/api/audio-library')).assets ?? [],
+  uploadAudioAsset: async (file: File) => {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    const res = await fetch('/api/audio-library/upload', {method: 'POST', body: form});
+    const data = (await res.json()) as {ok?: boolean; asset?: AudioLibraryAsset; error?: string};
+    if (!res.ok || data.ok === false || !data.asset) {
+      throw new Error(data.error || `${res.status} ${res.statusText}`);
+    }
+    return data.asset;
+  },
+  deleteAudioAsset: (aid: string) => request<{ok: boolean}>(`/api/audio-library/${enc(aid)}`, {method: 'DELETE'}),
+
+  // Auto-Clipping, Webcams, Storage Quota Cleanup
+  autoclipStatus: () => request<AutoClipStatus>('/api/autoclip/status'),
+  autoclipGsiConfig: async () => {
+    const res = await fetch('/api/autoclip/gsi-config');
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    return res.text();
+  },
+  webcams: async () => (await request<{webcams: WebcamDevice[]}>('/api/webcams')).webcams ?? [],
+  listWindows: () => request<OpenWindowsResponse>('/api/windows'),
+  setCaptureTarget: (body: {
+    mode: 'auto' | 'window' | 'portal' | 'monitor';
+    window_id?: string;
+    title?: string;
+    class?: string;
+    display?: string;
+    x?: number;
+    y?: number;
+    w?: number;
+    h?: number;
+    reset_token?: boolean;
+  }) =>
+    post<{ok: boolean; canceled?: boolean; error?: string; capture_target?: CaptureTarget | null}>(
+      '/api/capture-target',
+      body,
+    ),
+  runStorageCleanup: () =>
+    post<{ok: boolean; deleted: string[]; freed_bytes: number; remaining_bytes: number}>('/api/storage/cleanup'),
 
   checkUpdate: () => post<unknown>('/api/update/check'),
 };

@@ -12,6 +12,7 @@ import './styles/images.css';
 import './styles/viewer.css';
 import './styles/settings.css';
 import './styles/editor.css';
+import './styles/audio-tray.css';
 
 import {initLocale, subscribeLocale, t} from './lib/i18n';
 import {setNativeTrayLabels} from './lib/env';
@@ -26,6 +27,7 @@ import {Clips} from './screens/Clips';
 import {Images} from './screens/Images';
 import {Settings} from './screens/Settings';
 import {Editor} from './screens/Editor';
+import {AudioScreen} from './screens/Audio';
 import {About} from './screens/About';
 
 function syncNativeTrayLabels(): void {
@@ -107,6 +109,7 @@ function Screen({view}: {view: string}) {
   if (view === 'home') return <Home />;
   if (view === 'clips') return <Clips />;
   if (view === 'images') return <Images />;
+  if (view === 'audio') return <AudioScreen />;
   if (view === 'settings') return <Settings />;
   if (view === 'editor') return <Editor />;
   return <About />;

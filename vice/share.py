@@ -29,6 +29,7 @@ import re
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 from dataclasses import asdict
@@ -39,10 +40,13 @@ from urllib.parse import quote, urlsplit
 
 from importlib.resources import files as _pkg_files
 
+import aiohttp
 from aiohttp import WSMsgType, web
 
 from . import __version__
 from . import keys as keystore
+from . import pipewire
+from .autoclip import cs2_gsi_config_text
 from .editor import (DISCORD_MAX_BYTES, DISCORD_MAX_MB, DiscordTooLarge, EditorProjectStore,
                      ExportBusy, ExportManager, KeyBurn, Source, build_export_cmd,
                      canvas_for,
@@ -58,6 +62,8 @@ from .recorder import (IMAGE_EXTS, KEEP_ALL_STREAMS, _available_encoders,
                        slugify_clip_name)
 from .config import DISCORD_SIZE_CHOICES
 from .runtime import actual_home_dir, load_user_systemd_env, resolve_path, session_launch_env
+from .storage import AudioLibraryStore, ClipMetadataStore, enforce_storage_quota
+from .webcam import list_webcams
 
 log = logging.getLogger("vice.share")
 
@@ -350,7 +356,11 @@ def _proxy_path(path: Path) -> Path:
 def _purge_slug_proxies(slug: str, keep: frozenset[Path] = frozenset()) -> None:
     """Remove any cached preview proxies for a slug (all file versions)."""
     PROXY_DIR.mkdir(parents=True, exist_ok=True)
-    for pattern in (f"{glob.escape(slug)}*.mp4", f"{glob.escape(slug)}*_audio_*.m4a"):
+    for pattern in (
+        f"{glob.escape(slug)}*.mp4",
+        f"{glob.escape(slug)}*_audio_*.m4a",
+        f"{glob.escape(slug)}*_wave_*.json",
+    ):
         for p in PROXY_DIR.glob(pattern):
             if p not in keep:
                 p.unlink(missing_ok=True)
@@ -359,13 +369,75 @@ def _purge_slug_proxies(slug: str, keep: frozenset[Path] = frozenset()) -> None:
 def _current_cache_files(path: Path) -> list[Path]:
     """The thumbnail and previews already made for this exact file version."""
     proxy = _proxy_path(path)
-    found = [_thumb_path(path), proxy, *PROXY_DIR.glob(f"{glob.escape(proxy.stem)}_audio_*.m4a")]
+    found = [
+        _thumb_path(path),
+        proxy,
+        *PROXY_DIR.glob(f"{glob.escape(proxy.stem)}_audio_*.m4a"),
+        *PROXY_DIR.glob(f"{glob.escape(proxy.stem)}_wave_*.json"),
+    ]
     return [p for p in found if p.exists()]
 
 
 def _audio_preview_path(path: Path, index: int) -> Path:
     proxy = _proxy_path(path)
     return proxy.with_name(f"{proxy.stem}_audio_{index}.m4a")
+
+
+def _waveform_path(path: Path, index: int, buckets: int = 160) -> Path:
+    proxy = _proxy_path(path)
+    return proxy.with_name(f"{proxy.stem}_wave_{index}_{buckets}.json")
+
+
+async def _make_waveform(path: Path, index: int, buckets: int = 160) -> list[float]:
+    """Extract normalized peak/RMS waveform buckets [0..1] for one audio stream."""
+    buckets = max(16, min(480, int(buckets)))
+    target = _waveform_path(path, index, buckets)
+    if target.exists() and target.stat().st_size > 0:
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(data, list) and len(data) == buckets:
+                return [float(x) for x in data]
+        except Exception:
+            pass
+    target.parent.mkdir(parents=True, exist_ok=True)
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-threads", "1",
+        "-i", str(path), "-map", f"0:a:{index}", "-vn",
+        "-ac", "1", "-ar", "4000", "-f", "f32le", "pipe:1",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
+    raw, _ = await communicate_with_timeout(proc, timeout=60)
+    if proc.returncode != 0 or not raw:
+        return [0.0] * buckets
+    count = len(raw) // 4
+    if count <= 0:
+        return [0.0] * buckets
+    samples = struct.unpack(f"<{count}f", raw[:count * 4])
+    peaks: list[float] = []
+    step = count / buckets
+    max_peak = 0.0
+    for i in range(buckets):
+        a = int(i * step)
+        b = max(a + 1, min(count, int((i + 1) * step)))
+        p = 0.0
+        for s in samples[a:b]:
+            v = abs(s)
+            if v > p:
+                p = v
+        peaks.append(p)
+        if p > max_peak:
+            max_peak = p
+    if max_peak > 1e-4:
+        norm = [round(min(1.0, p / max_peak), 3) for p in peaks]
+    else:
+        norm = [0.0] * buckets
+    try:
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(norm), encoding="utf-8")
+        tmp.replace(target)
+    except OSError:
+        pass
+    return norm
 
 
 async def _make_audio_preview(path: Path, index: int) -> Path:
@@ -787,9 +859,18 @@ async def _make_preview_proxy(path: Path, vcodec: str) -> Optional[Path]:
 _DISCORD_TIMEOUT = 600
 
 
+def _track0_is_mix(audio_tracks: Optional[list[dict]]) -> bool:
+    if not audio_tracks:
+        return False
+    title = str(audio_tracks[0].get("title", "")).strip().lower()
+    return title.startswith("combined") or title == "mix" or "combined" in title
+
+
 async def _make_discord_copy(path: Path, duration: float,
                             audio_streams: int = 1, vcodec: str = "",
-                            max_mb: int = DISCORD_MAX_MB) -> Optional[Path]:
+                            max_mb: int = DISCORD_MAX_MB, *,
+                            mixdown: bool = False,
+                            audio_tracks: Optional[list[dict]] = None) -> Optional[Path]:
     """Return a copy of *path* small enough to drop into a Discord chat.
 
     The source itself when it is already an H.264 MP4 that fits, a cached
@@ -798,15 +879,23 @@ async def _make_discord_copy(path: Path, duration: float,
     budget as the editor's "optimize for Discord" export, so the two produce
     comparable files.
 
+    When *mixdown* is True and the clip has multiple audio streams without a
+    Combined Track 0, all audio streams are mixed down to 1 AAC track so
+    Discord's single-track player plays Game + Discord + Mic together instead
+    of dropping tracks 1+.
+
     *vcodec* is the source's video codec as ffprobe names it. A small AV1 or
     HEVC clip used to go out unconverted, and plenty of phones cannot play
     either in Discord (#289), so only H.264 is passed through.
     """
     max_bytes = max_mb * 1024 * 1024
+    first_is_mix = _track0_is_mix(audio_tracks)
+    needs_mixdown = bool(mixdown and audio_streams > 1 and not first_is_mix)
     try:
         already_small = (path.suffix.lower() == ".mp4"
                          and vcodec == "h264"
-                         and path.stat().st_size <= max_bytes)
+                         and path.stat().st_size <= max_bytes
+                         and not needs_mixdown)
     except OSError:
         return None
     if already_small:
@@ -816,14 +905,27 @@ async def _make_discord_copy(path: Path, duration: float,
     if out.exists() and 0 < out.stat().st_size <= max_bytes:
         return out
 
-    video_kbps, audio_kbps = discord_bitrates(duration, audio_streams, max_mb)
+    effective_streams = 1 if (mixdown and audio_streams > 1) else audio_streams
+    video_kbps, audio_kbps = discord_bitrates(duration, effective_streams, max_mb)
 
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(".mp4.tmp")
+    if needs_mixdown:
+        inputs_spec = "".join(f"[0:a:{i}]" for i in range(audio_streams))
+        audio_map = [
+            "-filter_complex",
+            f"{inputs_spec}amix=inputs={audio_streams}:duration=longest:normalize=0[amix]",
+            "-map", "0:v:0?", "-map", "[amix]",
+        ]
+    elif mixdown and audio_streams > 1 and first_is_mix:
+        audio_map = ["-map", "0:v:0?", "-map", "0:a:0?"]
+    else:
+        audio_map = ["-map", "0:v:0?", "-map", "0:a?"]
+
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
         "-i", str(path),
-        "-map", "0:v:0?", "-map", "0:a?",
+        *audio_map,
         # 1440p at a Discord-sized bitrate looks worse than the same bits
         # spent on 1080p, and Discord's inline player tops out there anyway.
         # The pad rounds both sides up: yuv420p has no odd dimension, and
@@ -1135,7 +1237,10 @@ async def _local_request_guard(req: web.Request, handler):
 class ShareServer:
     def __init__(self, cfg) -> None:
         self.cfg = cfg
-        self._local_app = web.Application(middlewares=[_local_request_guard])
+        self._local_app = web.Application(
+            middlewares=[_local_request_guard],
+            client_max_size=128 * 1024 * 1024,
+        )
         self._public_app = web.Application()
         self._local_runner: Optional[web.AppRunner] = None
         self._local_site: Optional[web.TCPSite] = None
@@ -1158,6 +1263,8 @@ class ShareServer:
         self._trimming: set[str] = set()
 
         self.playlists = PlaylistStore()
+        self.clip_meta = ClipMetadataStore()
+        self.audio_library = AudioLibraryStore()
         self._views = _load_views()
         self._clip_games = _load_clip_games()
         self._share_tokens = _load_share_tokens()
@@ -1198,6 +1305,15 @@ class ShareServer:
         self.key_overlay_move_cb: Optional[Callable[[bool], None]] = None
         # Starts installing the GSR Flatpak (Vice Flatpak only); False when it cannot.
         self.install_gsr_cb: Optional[Callable[[], bool]] = None
+        # Audio Tray, Mic Mute, Auto-Clip GSI callbacks injected by ViceDaemon.
+        self.get_audio_tray_cb: Optional[Callable[[], dict]] = None
+        self.apply_audio_preset_cb: Optional[Callable[[str], Coroutine]] = None
+        self.toggle_mic_mute_cb: Optional[Callable[[Optional[bool]], Coroutine]] = None
+        self.route_audio_apps_cb: Optional[Callable[[], Coroutine]] = None
+        self.handle_gsi_cb: Optional[Callable[[dict], Optional[dict]]] = None
+        self.get_autoclip_status_cb: Optional[Callable[[], dict]] = None
+        self.list_windows_cb: Optional[Callable[[], dict]] = None
+        self.set_capture_target_cb: Optional[Callable[[dict], Coroutine]] = None
 
         self._setup_local_routes()
         self._setup_public_routes()
@@ -1239,6 +1355,27 @@ class ShareServer:
         r.add_get("/api/clips/{slug}/discord",            self._api_discord_copy)
         r.add_post("/api/clips/{slug}/frame",             self._api_save_frame)
         r.add_get("/api/clips/{slug}/audio/{index}",      self._audio_track)
+        r.add_get("/api/clips/{slug}/waveform/{index}",   self._api_waveform)
+        r.add_post("/api/clips/{slug}/remix",             self._api_remix)
+        r.add_post("/api/clips/{slug}/favorite",          self._api_favorite)
+        r.add_post("/api/clips/{slug}/tags",              self._api_tags)
+        r.add_post("/api/clips/{slug}/gif",               self._api_clip_gif)
+        r.add_post("/api/clips/{slug}/webhook",           self._api_clip_webhook)
+        r.add_post("/api/clips/batch",                    self._api_clips_batch)
+        r.add_get("/api/audio/tray",                      self._api_audio_tray)
+        r.add_post("/api/audio/preset/{preset_id}",       self._api_audio_preset)
+        r.add_post("/api/audio/mic-mute",                 self._api_mic_mute)
+        r.add_get("/api/audio/levels",                    self._api_audio_levels)
+        r.add_post("/api/audio/route-now",                self._api_audio_route_now)
+        r.add_get("/api/audio-library",                   self._api_audio_library_list)
+        r.add_post("/api/audio-library/upload",           self._api_audio_library_upload)
+        r.add_get("/api/audio-library/{aid}",             self._api_audio_library_file)
+        r.add_delete("/api/audio-library/{aid}",          self._api_audio_library_delete)
+        r.add_post("/api/gsi",                            self._api_gsi)
+        r.add_get("/api/autoclip/status",                 self._api_autoclip_status)
+        r.add_get("/api/autoclip/gsi-config",             self._api_autoclip_gsi_config)
+        r.add_get("/api/webcams",                         self._api_webcams)
+        r.add_post("/api/storage/cleanup",                self._api_storage_cleanup)
         r.add_get("/api/app-state",                       self._api_get_app_state)
         r.add_post("/api/app-state",                      self._api_set_app_state)
         r.add_post("/api/clips/{slug}/view",              self._api_view)
@@ -1269,6 +1406,8 @@ class ShareServer:
         r.add_get("/api/config",               self._api_get_config)
         r.add_get("/api/theme/matugen",        self._api_matugen)
         r.add_get("/api/displays",             self._api_get_displays)
+        r.add_get("/api/windows",              self._api_list_windows)
+        r.add_post("/api/capture-target",      self._api_set_capture_target)
         r.add_get("/api/audio-sources",        self._api_get_audio_sources)
         r.add_post("/api/config",              self._api_set_config)
         r.add_get("/api/status",               self._api_status)
@@ -1615,6 +1754,7 @@ class ShareServer:
         enc = quote(slug, safe="")
         thumb_rev = f"{size}-{mtime_ns}"
         thumb_url = f"/t/{enc}?v={thumb_rev}" if _thumb_path(path).exists() else None
+        extra_meta = self.clip_meta.get(slug)
         return {
             "slug":       slug,
             "name":       path.name,
@@ -1623,6 +1763,10 @@ class ShareServer:
             "game":       self._clip_game(slug),
             "preview":    self._preview_state(slug, path),
             "views":      self._views.get(slug, 0),
+            "favorite":   bool(extra_meta.get("favorite", False)),
+            "tags":       list(extra_meta.get("tags", [])),
+            "notes":      str(extra_meta.get("notes", "")),
+            "audio_mix":  extra_meta.get("audio_mix"),
             # Keys were kept beside this clip for the viewer's overlay.
             "keys":       keystore.sidecar_path(slug).exists(),
             "duration":   meta.get("duration", 0),
@@ -1964,6 +2108,8 @@ class ShareServer:
                     meta.get("audio_streams", 1),
                     meta.get("vcodec", ""),
                     max_mb,
+                    mixdown=True,
+                    audio_tracks=meta.get("audio_tracks"),
                 )
         finally:
             self._proxy_tasks.discard(task)
@@ -2063,6 +2209,7 @@ class ShareServer:
             _save_views(self._views)
         if self._clip_games.pop(slug, None) is not None:
             self._save_clip_games()
+        self.clip_meta.on_clip_deleted(slug)
         self._forget_share_token(slug)
         if self.playlists.on_clip_deleted(slug):
             await self._broadcast_playlists()
@@ -2302,6 +2449,7 @@ class ShareServer:
             await self._broadcast_playlists()
         if self.editor_project.on_clip_renamed(slug, new_slug):
             await self.broadcast({"type": "editor_project_changed"})
+        self.clip_meta.on_clip_renamed(slug, new_slug)
         if slug in self._views:
             self._views[new_slug] = self._views.pop(slug)
             _save_views(self._views)
@@ -2778,10 +2926,27 @@ class ShareServer:
                                   "items": body["items"]})
         return web.json_response({"ok": True})
 
-    async def _editor_sources(self, project: dict) -> dict[str, Source]:
+    async def _editor_sources(self, project: dict) -> tuple[dict[str, Source], dict[str, Source]]:
         sources: dict[str, Source] = {}
+        audio_sources: dict[str, Source] = {}
         for it in project.get("items", []):
-            cid = it.get("clipId") if isinstance(it, dict) else None
+            if not isinstance(it, dict):
+                continue
+            aid = it.get("audioAssetId")
+            if aid and aid not in audio_sources:
+                ap = self.audio_library.resolve(str(aid))
+                if ap and ap.exists():
+                    meta = await probe_media(ap) or {}
+                    audio_sources[str(aid)] = Source(
+                        path=ap,
+                        duration=float(meta.get("duration", 0) or 0),
+                        width=0,
+                        height=0,
+                        has_audio=True,
+                        audio_streams=max(1, int(meta.get("audio_streams", 1) or 1)),
+                    )
+                continue
+            cid = it.get("clipId")
             if not cid or cid in sources:
                 continue
             path = self._clips.get(cid)
@@ -2796,7 +2961,7 @@ class ShareServer:
                 has_audio=meta.get("audio_streams", 0) > 0,
                 audio_streams=meta.get("audio_streams", 0),
             )
-        return sources
+        return sources, audio_sources
 
     async def _api_editor_export(self, req: web.Request) -> web.Response:
         try:
@@ -2811,10 +2976,16 @@ class ShareServer:
             return web.json_response(
                 {"ok": False, "error": "an export is already running"}, status=409)
 
-        sources = await self._editor_sources(raw)
-        project, errors = validate_project(raw, sources)
+        sources, audio_sources = await self._editor_sources(raw)
+        project, errors = validate_project(raw, sources, audio_sources=audio_sources)
         if errors:
             return web.json_response({"ok": False, "errors": errors}, status=400)
+
+        output_format = str(body.get("format", "mp4") or "mp4").lower()
+        if output_format not in ("mp4", "gif"):
+            output_format = "mp4"
+        aspect_ratio = str(body.get("aspect_ratio", "source") or "source")
+        aspect_mode = str(body.get("aspect_mode", "blur_bg") or "blur_bg")
 
         out_dir = resolve_path(self.cfg.output.directory)
         location = body.get("location", "library")
@@ -2836,13 +3007,13 @@ class ShareServer:
 
         requested = body.get("filename")
         if requested:
-            name = sanitize_export_name(str(requested))
+            name = sanitize_export_name(str(requested), ext=output_format)
             if not name:
                 return web.json_response(
                     {"ok": False, "error": "that name will not work as a file"},
                     status=400)
         else:
-            name = default_export_name(dest)
+            name = default_export_name(dest, ext=output_format)
         final = dest / name
         if final.exists():
             return web.json_response(
@@ -2855,8 +3026,8 @@ class ShareServer:
         for path, text in text_file_contents(project, work).items():
             path.write_text(text)
 
-        tmp = dest / f".{final.stem}.export.mp4"
-        discord_optimized = bool(body.get("discord_optimized"))
+        tmp = dest / f".{final.stem}.export.{output_format}"
+        discord_optimized = bool(body.get("discord_optimized")) and output_format == "mp4"
         accent = str(body.get("accent", "")) or "#0099ff"
         key_burn = None
         if body.get("keys"):
@@ -2869,13 +3040,19 @@ class ShareServer:
                                    text_dir=work,
                                    discord_optimized=discord_optimized,
                                    key_burn=key_burn,
-                                   discord_max_mb=self._discord_max_mb())
+                                   discord_max_mb=self._discord_max_mb(),
+                                   audio_sources=audio_sources,
+                                   aspect_ratio=aspect_ratio,
+                                   aspect_mode=aspect_mode,
+                                   output_format=output_format)
         except DiscordTooLarge as exc:
             shutil.rmtree(work, ignore_errors=True)
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
         add_to_library = bool(body.get("add_to_library"))
 
         async def on_done(path: Path) -> Optional[dict]:
+            if output_format == "gif":
+                return None
             target = path
             if location != "library" and add_to_library:
                 copy = out_dir / name
@@ -2967,10 +3144,12 @@ class ShareServer:
             Config, RecordingConfig, HotkeyConfig, OutputConfig, SharingConfig,
             DiscordConfig, DiscordCustomGame, UpdatesConfig, NotificationsConfig,
             UIConfig, OverlayConfig, VoiceConfig,
+            AutoClipConfig, StorageConfig, HudConfig, WebcamConfig,
             clamp_recording_limits, ensure_buffer_covers_clip_presets, normalize_notifications,
             normalize_sharing,
             normalize_overlay,
             normalize_voice,
+            normalize_extended,
             normalize_clip_presets, normalize_combo, normalize_focus_blocklist,
             validate_hotkeys,
             load as load_cfg, save as save_cfg,
@@ -3009,10 +3188,9 @@ class ShareServer:
         if hotkeys_raw.get("clip"):
             hotkeys_raw["clip"] = normalize_combo(str(hotkeys_raw["clip"]).strip())
         # Cleared in the UI means unbound, not bound to the empty string.
-        shot = str(hotkeys_raw.get("screenshot") or "").strip()
-        hotkeys_raw["screenshot"] = normalize_combo(shot) if shot else None
-        toggle = str(hotkeys_raw.get("key_overlay") or "").strip()
-        hotkeys_raw["key_overlay"] = normalize_combo(toggle) if toggle else None
+        for opt_hk in ("screenshot", "key_overlay", "mic_mute", "mic_ptt", "bookmark"):
+            val = str(hotkeys_raw.get(opt_hk) or "").strip()
+            hotkeys_raw[opt_hk] = normalize_combo(val) if val else None
         try:
             hotkeys_raw["clip_presets"] = normalize_clip_presets(
                 hotkeys_raw.get("clip_presets", []),
@@ -3066,6 +3244,22 @@ class ShareServer:
                 k: v for k, v in merged.get("voice", {}).items()
                 if k in VoiceConfig.__dataclass_fields__
             }),
+            autoclip=AutoClipConfig(**{
+                k: v for k, v in merged.get("autoclip", {}).items()
+                if k in AutoClipConfig.__dataclass_fields__
+            }),
+            storage=StorageConfig(**{
+                k: v for k, v in merged.get("storage", {}).items()
+                if k in StorageConfig.__dataclass_fields__
+            }),
+            hud=HudConfig(**{
+                k: v for k, v in merged.get("hud", {}).items()
+                if k in HudConfig.__dataclass_fields__
+            }),
+            webcam=WebcamConfig(**{
+                k: v for k, v in merged.get("webcam", {}).items()
+                if k in WebcamConfig.__dataclass_fields__
+            }),
         )
         try:
             validate_hotkeys(new_cfg.hotkeys)
@@ -3077,6 +3271,7 @@ class ShareServer:
         normalize_notifications(new_cfg)
         normalize_sharing(new_cfg)
         normalize_voice(new_cfg)
+        normalize_extended(new_cfg)
 
         old_cfg = copy.deepcopy(self.cfg)
         image_dir_changed = (
@@ -3084,25 +3279,25 @@ class ShareServer:
             != getattr(new_cfg.output, "image_directory", "")
         )
         # embed_color is read per-request (the UI syncs it on theme switches)
-        # and share_discord_file only by the UI, so neither demands a daemon
-        # restart.
+        # and share_discord_file/webhook only by the UI/webhook, so neither
+        # demands a daemon restart.
         old_sharing = copy.deepcopy(old_cfg.sharing)
         new_sharing = copy.deepcopy(new_cfg.sharing)
         old_sharing.embed_color = new_sharing.embed_color = ""
         old_sharing.share_discord_file = new_sharing.share_discord_file = False
         old_sharing.discord_max_mb = new_sharing.discord_max_mb = DISCORD_MAX_MB
+        old_sharing.discord_webhook_url = new_sharing.discord_webhook_url = ""
         restart_required = (
             old_sharing != new_sharing
             or old_cfg.recording.gsr_args != new_cfg.recording.gsr_args
         )
 
         # Apply live (some settings still require daemon restart, e.g. recorder
-        # Apply live (some settings still require daemon restart, e.g. recorder
         # backend). vice-app reads "ui" at startup and on close/minimize;
         # carry it across so self.cfg still matches what is on disk.
         # "notifications" is read each time a sound plays (#297).
         for field in ("recording", "hotkeys", "output", "sharing", "discord", "ui", "overlay",
-                      "notifications", "voice"):
+                      "notifications", "voice", "autoclip", "storage", "hud", "webcam"):
             setattr(self.cfg, field, getattr(new_cfg, field))
 
         apply_error: str | None = None
@@ -3111,7 +3306,8 @@ class ShareServer:
                 await self.apply_config_cb()
             except Exception as exc:
                 # Keep runtime state stable and reject invalid live changes.
-                for field in ("recording", "hotkeys", "output", "sharing", "discord"):
+                for field in ("recording", "hotkeys", "output", "sharing", "discord",
+                              "autoclip", "storage", "hud", "webcam"):
                     setattr(self.cfg, field, getattr(old_cfg, field))
 
                 try:
@@ -3214,6 +3410,677 @@ class ShareServer:
         response = web.json_response({"ok": True})
         asyncio.get_event_loop().call_later(0.2, lambda: os.kill(os.getpid(), _sig.SIGTERM))
         return response
+
+    # ── Audio Tray, Waveforms, Remix, Favorites/Tags, GIF, Webhook, Audio Library, GSI ──
+
+    async def _api_waveform(self, req: web.Request) -> web.Response:
+        slug = req.match_info["slug"]
+        path = self._clips.get(slug)
+        raw_index = req.match_info["index"]
+        if not path or not path.exists() or not re.fullmatch(r"[0-9]{1,4}", raw_index):
+            raise web.HTTPNotFound()
+        index = int(raw_index)
+        meta = await self._get_meta(slug, path)
+        if index >= meta.get("audio_streams", 0):
+            raise web.HTTPNotFound()
+        try:
+            buckets = int(req.query.get("buckets", "160"))
+        except ValueError:
+            buckets = 160
+        peaks = await _make_waveform(path, index, buckets=buckets)
+        return web.json_response({"slug": slug, "index": index, "buckets": len(peaks), "peaks": peaks})
+
+    async def _api_remix(self, req: web.Request) -> web.Response:
+        """Apply a custom multi-track mix (volumes/mutes per audio stream) to a
+        clip, either updating its Track 0 / flattened audio in place or saving
+        as a new clip copy."""
+        slug = req.match_info["slug"]
+        path = self._clips.get(slug)
+        if not path or not path.exists():
+            raise web.HTTPNotFound()
+        if slug in self._trimming:
+            return self._trim_running_response()
+        try:
+            body = await req.json()
+        except ValueError:
+            return web.json_response({"ok": False, "error": "invalid JSON"}, status=400)
+        tracks_req = body.get("tracks")
+        if not isinstance(tracks_req, list) or not tracks_req:
+            return web.json_response({"ok": False, "error": "tracks list is required"}, status=400)
+        as_copy = bool(body.get("copy", True))
+        flatten = bool(body.get("flatten", False))
+
+        meta = await self._get_meta(slug, path)
+        stream_count = int(meta.get("audio_streams", 0) or 0)
+        if stream_count == 0:
+            return web.json_response({"ok": False, "error": "clip has no audio streams"}, status=400)
+
+        # Build track gains: map stream index -> (volume, muted)
+        gains: dict[int, float] = {}
+        saved_mix: dict[str, dict] = {}
+        for item in tracks_req:
+            if not isinstance(item, dict):
+                continue
+            try:
+                idx = int(item.get("index", -1))
+                vol = max(0.0, min(2.0, float(item.get("volume", 1.0))))
+            except (TypeError, ValueError):
+                continue
+            muted = bool(item.get("muted", False))
+            if 0 <= idx < stream_count:
+                gains[idx] = 0.0 if muted else vol
+                saved_mix[str(idx)] = {"volume": round(vol, 3), "muted": muted}
+
+        if not gains:
+            return web.json_response({"ok": False, "error": "no valid audio track indices"}, status=400)
+
+        # Save mix preferences even if user only wants to persist viewer mix
+        if bool(body.get("save_state_only")):
+            self.clip_meta.set_audio_mix(slug, saved_mix)
+            asyncio.create_task(self._broadcast_clip(slug, path))
+            return web.json_response({"ok": True, "slug": slug, "audio_mix": saved_mix})
+
+        audio_tracks = meta.get("audio_tracks") or []
+        first_is_mix = _track0_is_mix(audio_tracks) and stream_count > 1
+
+        # Determine which streams form the mixed output
+        mix_indices = [
+            i for i in sorted(gains)
+            if (not first_is_mix or i > 0) and gains[i] > 0.001
+        ]
+        # Fallback if caller explicitly passed only index 0
+        if not mix_indices and 0 in gains and gains[0] > 0.001:
+            mix_indices = [0]
+
+        filter_parts: list[str] = []
+        if not mix_indices:
+            dur = max(0.5, float(meta.get("duration", 1.0) or 1.0))
+            filter_parts.append(f"anullsrc=r=48000:cl=stereo,atrim=0:{dur:.3f}[amix]")
+        elif len(mix_indices) == 1:
+            i = mix_indices[0]
+            filter_parts.append(f"[0:a:{i}]volume={gains[i]:.3f}[amix]")
+        else:
+            labels = []
+            for i in mix_indices:
+                filter_parts.append(f"[0:a:{i}]volume={gains[i]:.3f}[m{i}]")
+                labels.append(f"[m{i}]")
+            filter_parts.append(
+                "".join(labels)
+                + f"amix=inputs={len(labels)}:duration=longest:normalize=0[amix]"
+            )
+
+        ext = path.suffix.lstrip(".") or "mp4"
+        tmp = path.with_suffix(f".remixing.{ext}")
+        faststart = ["-movflags", "+faststart"] if ext == "mp4" else []
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(path)]
+
+        if flatten or not first_is_mix:
+            cmd += [
+                "-filter_complex", ";".join(filter_parts),
+                "-map", "0:v:0?", "-map", "[amix]",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                "-metadata:s:a:0", "title=Combined Mix",
+                *faststart, "-y", str(tmp),
+            ]
+        else:
+            # Rebuild Track 0 Mix and preserve individual tracks 1..N with their new volumes/titles
+            out_maps = ["-map", "0:v:0?", "-map", "[amix]"]
+            meta_args = ["-metadata:s:a:0", "title=Combined Mix"]
+            for i in range(1, stream_count):
+                g = gains.get(i, 1.0)
+                filter_parts.append(f"[0:a:{i}]volume={g:.3f}[t{i}]")
+                out_maps += ["-map", f"[t{i}]"]
+                title = (audio_tracks[i].get("title") if i < len(audio_tracks) else None) or f"Track {i + 1}"
+                meta_args += [f"-metadata:s:a:{i}", f"title={title}"]
+            cmd += [
+                "-filter_complex", ";".join(filter_parts),
+                *out_maps, *meta_args,
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                *faststart, "-y", str(tmp),
+            ]
+
+        self._trimming.add(slug)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await communicate_with_timeout(proc, timeout=300)
+            if proc.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
+                tmp.unlink(missing_ok=True)
+                err = (stderr or b"").decode(errors="replace").strip()[-300:]
+                return web.json_response({"ok": False, "error": err or "remix failed"}, status=500)
+
+            if as_copy:
+                stem = f"{path.stem}-mix"
+                target = path.with_name(f"{stem}{path.suffix}")
+                n = 2
+                while target.exists():
+                    target = path.with_name(f"{stem}-{n}{path.suffix}")
+                    n += 1
+                tmp.replace(target)
+                self.clip_meta.set_audio_mix(target.stem, saved_mix)
+                self.add_clip(target, self._clip_game(slug), session=slug in self._clip_games)
+                return web.json_response({"ok": True, "slug": target.stem, "copy": True})
+
+            tmp.replace(path)
+            self.clip_meta.set_audio_mix(slug, saved_mix)
+            _purge_slug_proxies(slug)
+            _purge_clip_discord(path)
+            self._meta.pop(slug, None)
+            asyncio.create_task(self._broadcast_clip(slug, path))
+            return web.json_response({"ok": True, "slug": slug, "copy": False})
+        except asyncio.TimeoutError:
+            tmp.unlink(missing_ok=True)
+            return web.json_response({"ok": False, "error": "remix timed out"}, status=504)
+        finally:
+            self._trimming.discard(slug)
+            tmp.unlink(missing_ok=True)
+
+    async def _api_favorite(self, req: web.Request) -> web.Response:
+        slug = req.match_info["slug"]
+        path = self._clips.get(slug)
+        if not path or not path.exists():
+            raise web.HTTPNotFound()
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        cur = bool(self.clip_meta.get(slug).get("favorite", False))
+        val = bool(body["favorite"]) if isinstance(body, dict) and "favorite" in body else (not cur)
+        self.clip_meta.set_favorite(slug, val)
+        asyncio.create_task(self._broadcast_clip(slug, path))
+        return web.json_response({"ok": True, "slug": slug, "favorite": val})
+
+    async def _api_tags(self, req: web.Request) -> web.Response:
+        slug = req.match_info["slug"]
+        path = self._clips.get(slug)
+        if not path or not path.exists():
+            raise web.HTTPNotFound()
+        try:
+            body = await req.json()
+        except ValueError:
+            return web.json_response({"ok": False, "error": "invalid JSON"}, status=400)
+        if isinstance(body, dict) and "tags" in body and isinstance(body["tags"], list):
+            notes_arg = body["notes"] if isinstance(body.get("notes"), str) else None
+            updated = self.clip_meta.set_tags(slug, body["tags"], notes=notes_arg)
+            tags = updated["tags"]
+        elif isinstance(body, dict) and "notes" in body and isinstance(body["notes"], str):
+            self.clip_meta.set_notes(slug, body["notes"])
+            tags = None
+        else:
+            tags = None
+        entry = self.clip_meta.get(slug)
+        asyncio.create_task(self._broadcast_clip(slug, path))
+        return web.json_response({
+            "ok": True,
+            "slug": slug,
+            "tags": tags if tags is not None else entry.get("tags", []),
+            "notes": entry.get("notes", ""),
+        })
+
+    async def _api_clip_gif(self, req: web.Request) -> web.Response:
+        """Create a high-quality palette-optimized GIF from a clip segment."""
+        slug = req.match_info["slug"]
+        path = self._clips.get(slug)
+        if not path or not path.exists():
+            raise web.HTTPNotFound()
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        meta = await self._get_meta(slug, path)
+        dur = float(meta.get("duration", 0) or 0)
+        start = max(0.0, float(body.get("start", 0.0) or 0.0))
+        end = float(body.get("end", min(dur, start + 15.0) if dur > 0 else 10.0) or 10.0)
+        if end <= start:
+            end = start + 5.0
+        span = min(30.0, max(0.5, end - start))
+        fps = max(5, min(25, int(body.get("fps", 15) or 15)))
+        width = max(240, min(960, int(body.get("width", 540) or 540)))
+
+        out_dir = resolve_path(self.cfg.output.directory)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out = out_dir / f"{slug}.gif"
+        n = 2
+        while out.exists():
+            out = out_dir / f"{slug}-{n}.gif"
+            n += 1
+        tmp = out.with_suffix(".gif.tmp")
+
+        vf = (
+            f"fps={fps},scale=min({width}\\,iw):-2:flags=lanczos,"
+            "split[s0][s1];[s0]palettegen=stats_mode=diff[p];"
+            "[s1][p]paletteuse=dither=bayer:bayer_scale=3"
+        )
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{start:.3f}", "-t", f"{span:.3f}",
+            "-i", str(path), "-vf", vf, "-f", "gif", "-y", str(tmp),
+        ]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await communicate_with_timeout(proc, timeout=180)
+            if proc.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
+                tmp.unlink(missing_ok=True)
+                err = (stderr or b"").decode(errors="replace").strip()[-300:]
+                return web.json_response({"ok": False, "error": err or "GIF export failed"}, status=500)
+            tmp.replace(out)
+            return web.json_response({
+                "ok": True,
+                "path": str(out),
+                "name": out.name,
+                "size": out.stat().st_size,
+            })
+        except asyncio.TimeoutError:
+            tmp.unlink(missing_ok=True)
+            return web.json_response({"ok": False, "error": "GIF export timed out"}, status=504)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    async def _api_clip_webhook(self, req: web.Request) -> web.Response:
+        """Upload a clip directly to a Discord Webhook URL (auto-compressing
+        to the configured Discord cap if needed)."""
+        slug = req.match_info["slug"]
+        path = self._clips.get(slug)
+        if not path or not path.exists():
+            raise web.HTTPNotFound()
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        url = str((body.get("webhook_url") if isinstance(body, dict) else "") or
+                  getattr(self.cfg.sharing, "discord_webhook_url", "") or "").strip()
+        if not url.startswith(("https://discord.com/api/webhooks/",
+                               "https://discordapp.com/api/webhooks/",
+                               "https://ptb.discord.com/api/webhooks/",
+                               "https://canary.discord.com/api/webhooks/")):
+            return web.json_response(
+                {"ok": False, "error": "Set a valid Discord Webhook URL in Settings → Sharing first."},
+                status=400,
+            )
+        try:
+            upload_path = await self._prepare_discord_copy(slug, path)
+        except DiscordTooLarge as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        if upload_path is None or not upload_path.exists():
+            return web.json_response({"ok": False, "error": "Could not prepare Discord file"}, status=500)
+
+        content = str((body.get("message") if isinstance(body, dict) else "") or "").strip()
+        if not content:
+            game = self._clip_game(slug)
+            content = f"**{slug}**" + (f" · {game}" if game else "")
+
+        data = aiohttp.FormData()
+        data.add_field("payload_json", json.dumps({"content": content[:2000]}))
+        raw_bytes = await asyncio.to_thread(upload_path.read_bytes)
+        data.add_field(
+            "files[0]",
+            raw_bytes,
+            filename=f"{slug}.mp4",
+            content_type="video/mp4",
+        )
+        try:
+            timeout = aiohttp.ClientTimeout(total=120)
+            async with aiohttp.ClientSession(timeout=timeout) as sess:
+                async with sess.post(url, data=data) as resp:
+                    if 200 <= resp.status < 300:
+                        return web.json_response({"ok": True, "status": resp.status})
+                    detail = (await resp.text())[:300]
+                    return web.json_response(
+                        {"ok": False, "error": f"Discord rejected upload ({resp.status}): {detail}"},
+                        status=502,
+                    )
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": f"Webhook upload failed: {exc}"}, status=502)
+
+    async def _api_clips_batch(self, req: web.Request) -> web.Response:
+        """Batch operations on multiple clip slugs: delete, favorite, unfavorite, add_playlist."""
+        try:
+            body = await req.json()
+        except ValueError:
+            return web.json_response({"ok": False, "error": "invalid JSON"}, status=400)
+        action = str(body.get("action", "")).strip().lower()
+        slugs = [str(s) for s in (body.get("slugs") or []) if isinstance(s, str)]
+        if not slugs:
+            return web.json_response({"ok": False, "error": "slugs required"}, status=400)
+
+        done: list[str] = []
+        if action == "delete":
+            pl_changed = False
+            ed_changed = False
+            for slug in slugs:
+                if slug in self._trimming or slug not in self._clips:
+                    continue
+                p = self._clips.pop(slug, None)
+                _purge_clip_discord(p)
+                if p and p.exists():
+                    p.unlink(missing_ok=True)
+                _purge_slug_thumbs(slug)
+                _purge_slug_proxies(slug)
+                (HIGHLIGHTS_DIR / f"{slug}.json").unlink(missing_ok=True)
+                keystore.delete_sidecar(slug)
+                self._meta.pop(slug, None)
+                self._views.pop(slug, None)
+                self._clip_games.pop(slug, None)
+                self.clip_meta.on_clip_deleted(slug)
+                self._forget_share_token(slug)
+                if self.playlists.on_clip_deleted(slug):
+                    pl_changed = True
+                if self.editor_project.on_clip_deleted(slug):
+                    ed_changed = True
+                await self.broadcast({"type": "clip_deleted", "slug": slug})
+                done.append(slug)
+            if done:
+                _save_views(self._views)
+                self._save_clip_games()
+            if pl_changed:
+                await self._broadcast_playlists()
+            if ed_changed:
+                await self.broadcast({"type": "editor_project_changed"})
+        elif action in ("favorite", "unfavorite"):
+            fav = action == "favorite"
+            for slug in slugs:
+                p = self._clips.get(slug)
+                if not p or not p.exists():
+                    continue
+                self.clip_meta.set_favorite(slug, fav)
+                asyncio.create_task(self._broadcast_clip(slug, p))
+                done.append(slug)
+        elif action == "add_playlist":
+            pid = str(body.get("playlist_id", "")).strip()
+            if not pid:
+                return web.json_response({"ok": False, "error": "playlist_id required"}, status=400)
+            for slug in slugs:
+                if slug not in self._clips:
+                    continue
+                try:
+                    self.playlists.add_clip(pid, slug)
+                    done.append(slug)
+                except KeyError:
+                    return web.json_response({"ok": False, "error": "playlist not found"}, status=404)
+            if done:
+                await self._broadcast_playlists()
+        else:
+            return web.json_response({"ok": False, "error": f"unknown batch action {action!r}"}, status=400)
+
+        return web.json_response({"ok": True, "action": action, "count": len(done), "slugs": done})
+
+    async def _api_list_windows(self, _: web.Request) -> web.Response:
+        if self.list_windows_cb is not None:
+            payload = await asyncio.to_thread(self.list_windows_cb)
+            return web.json_response(payload)
+        from . import active_window
+        from .recorder import gsr_wayland_game_capture_supported, gsr_window_capture_supported
+        windows = await asyncio.to_thread(active_window.list_open_windows)
+        is_wl = not gsr_window_capture_supported()
+        return web.json_response({
+            "windows": windows,
+            "capture_target": None,
+            "is_wayland": is_wl,
+            "portal_supported": bool(is_wl and gsr_wayland_game_capture_supported("portal")),
+            "window_list_supported": bool(active_window.supported_compositor()),
+        })
+
+    async def _api_set_capture_target(self, req: web.Request) -> web.Response:
+        try:
+            body = await req.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "expected object"}, status=400)
+        if self.set_capture_target_cb is None:
+            return web.json_response({"ok": False, "error": "daemon unavailable"}, status=503)
+        try:
+            res = await self.set_capture_target_cb(body)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+        status = 200 if res.get("ok") else (400 if res.get("bad_request") else 200)
+        return web.json_response(res, status=status)
+
+    async def _api_audio_tray(self, _: web.Request) -> web.Response:
+        if self.get_audio_tray_cb is not None:
+            payload = await asyncio.to_thread(self.get_audio_tray_cb)
+            return web.json_response(payload)
+        state = await asyncio.to_thread(pipewire.discover_audio_state)
+        rec = self.cfg.recording
+        layers = list(rec.audio_layers) if rec.audio_layers else pipewire.default_audio_layers()
+        return web.json_response({
+            "enabled": bool(rec.audio_layering_enabled),
+            "mode": rec.audio_layering_mode,
+            "exclude_clip_sounds": bool(rec.exclude_clip_sounds),
+            "mix_first": bool(rec.audio_tracks_mix_first),
+            "mic_muted": bool(rec.mic_muted),
+            "mic_noise_gate": bool(rec.mic_noise_gate),
+            "mic_noise_gate_threshold_db": float(rec.mic_noise_gate_threshold_db),
+            "mic_highpass": bool(rec.mic_highpass),
+            "mic_normalize": bool(rec.mic_normalize),
+            "mic_push_to_talk": bool(rec.mic_push_to_talk),
+            "mic_mono": bool(rec.microphone_mono),
+            "layers": layers,
+            "presets": {
+                k: {
+                    "name": v.get("name") or v.get("label") or k,
+                    "description": v.get("description", ""),
+                }
+                for k, v in pipewire.AUDIO_LAYER_PRESETS.items()
+            },
+            "pipewire": state,
+            "active_virtual_sinks": {},
+            "router_active": False,
+        })
+
+    async def _api_audio_preset(self, req: web.Request) -> web.Response:
+        preset_id = req.match_info["preset_id"]
+        if preset_id not in pipewire.AUDIO_LAYER_PRESETS:
+            return web.json_response({"ok": False, "error": "unknown audio preset"}, status=404)
+        if self.apply_audio_preset_cb is not None:
+            result = await self.apply_audio_preset_cb(preset_id)
+            return web.json_response(result)
+        from .config import save as save_cfg
+        patch = pipewire.build_preset_layers(preset_id)
+        if not patch:
+            return web.json_response({"ok": False, "error": "unknown audio preset"}, status=404)
+        rec = self.cfg.recording
+        rec.audio_layering_enabled = bool(patch["audio_layering_enabled"])
+        rec.audio_tracks_mix_first = bool(patch["audio_tracks_mix_first"])
+        rec.exclude_clip_sounds = bool(patch["exclude_clip_sounds"])
+        rec.capture_audio = bool(patch["capture_audio"])
+        rec.capture_microphone = bool(patch["capture_microphone"])
+        rec.audio_layers = list(patch["audio_layers"])
+        save_cfg(self.cfg)
+        return web.json_response({"ok": True, "preset": preset_id, "layers": rec.audio_layers})
+
+    async def _api_mic_mute(self, req: web.Request) -> web.Response:
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        desired = body.get("muted") if isinstance(body, dict) and "muted" in body else None
+        if desired is not None:
+            desired = bool(desired)
+        if self.toggle_mic_mute_cb is not None:
+            muted = await self.toggle_mic_mute_cb(desired)
+            return web.json_response({"ok": True, "mic_muted": muted})
+        new_val = (not self.cfg.recording.mic_muted) if desired is None else desired
+        self.cfg.recording.mic_muted = new_val
+        src = (
+            self.cfg.recording.microphone_source
+            if self.cfg.recording.microphone_source not in ("", "default_input")
+            else "@DEFAULT_SOURCE@"
+        )
+        await asyncio.to_thread(pipewire.set_source_mute, src, new_val)
+        return web.json_response({"ok": True, "mic_muted": new_val})
+
+    async def _api_audio_levels(self, _: web.Request) -> web.Response:
+        """Quick live VU meter snapshot (0..1 linear + dB) for each enabled layer."""
+        tray = (await asyncio.to_thread(self.get_audio_tray_cb)) if self.get_audio_tray_cb else {}
+        virtual_sinks = tray.get("active_virtual_sinks") or {}
+        layers = (
+            list(self.cfg.recording.audio_layers)
+            if self.cfg.recording.audio_layers
+            else pipewire.default_audio_layers()
+        )
+        default_sink = await asyncio.to_thread(pipewire.get_default_hardware_sink)
+        default_mic = await asyncio.to_thread(pipewire.get_default_mic_source)
+
+        def _measure_all() -> dict[str, dict]:
+            out: dict[str, dict] = {}
+            for layer in layers:
+                lid = str(layer.get("id", ""))
+                if not lid or not layer.get("enabled", True):
+                    continue
+                if lid == "mic":
+                    src = default_mic
+                elif lid in virtual_sinks:
+                    sink_name = virtual_sinks[lid]
+                    src = sink_name if sink_name.endswith(".monitor") else f"{sink_name}.monitor"
+                elif default_sink:
+                    src = f"{default_sink}.monitor"
+                else:
+                    src = None
+                db = pipewire.sample_source_rms_db(src, duration=0.05) if src else -60.0
+                if lid == "mic" and self.cfg.recording.mic_muted:
+                    db = -60.0
+                norm = max(0.0, min(1.0, (db + 60.0) / 60.0))
+                out[lid] = {"db": db, "level": round(norm, 3)}
+            return out
+
+        levels = await asyncio.to_thread(_measure_all)
+        return web.json_response({"levels": levels, "mic_muted": bool(self.cfg.recording.mic_muted)})
+
+    async def _api_audio_route_now(self, _: web.Request) -> web.Response:
+        if self.route_audio_apps_cb is not None:
+            routed = await self.route_audio_apps_cb()
+            return web.json_response({"ok": True, "routed": routed})
+        return web.json_response({"ok": False, "error": "PipeWire layer router not active"})
+
+    async def _api_audio_library_list(self, _: web.Request) -> web.Response:
+        return web.json_response({"assets": await self.audio_library.list_assets()})
+
+    async def _api_audio_library_upload(self, req: web.Request) -> web.Response:
+        reader = await req.multipart()
+        field = await reader.next()
+        if field is None:
+            return web.json_response({"ok": False, "error": "multipart file required"}, status=400)
+        filename = field.filename or "audio.mp3"
+        chunks = bytearray()
+        max_size = 64 * 1024 * 1024
+        while True:
+            chunk = await field.read_chunk(65536)
+            if not chunk:
+                break
+            chunks.extend(chunk)
+            if len(chunks) > max_size:
+                return web.json_response({"ok": False, "error": "audio file exceeds 64 MB"}, status=413)
+        try:
+            entry = await self.audio_library.save_upload(filename, bytes(chunks))
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        return web.json_response({"ok": True, "asset": entry})
+
+    async def _api_audio_library_file(self, req: web.Request) -> web.Response:
+        aid = req.match_info["aid"]
+        path = self.audio_library.resolve(aid)
+        if not path or not path.exists():
+            raise web.HTTPNotFound()
+        mime_map = {
+            ".mp3": "audio/mpeg",
+            ".wav": "audio/wav",
+            ".ogg": "audio/ogg",
+            ".flac": "audio/flac",
+            ".m4a": "audio/mp4",
+            ".opus": "audio/opus",
+            ".aac": "audio/aac",
+        }
+        ctype = mime_map.get(path.suffix.lower(), "application/octet-stream")
+        return web.FileResponse(path, headers={"Content-Type": ctype, "Accept-Ranges": "bytes"})
+
+    async def _api_audio_library_delete(self, req: web.Request) -> web.Response:
+        aid = req.match_info["aid"]
+        if self.audio_library.delete(aid):
+            return web.json_response({"ok": True})
+        raise web.HTTPNotFound()
+
+    async def _api_gsi(self, req: web.Request) -> web.Response:
+        """CS2 & Dota 2 Game State Integration HTTP endpoint."""
+        try:
+            payload = await req.json()
+        except ValueError:
+            return web.json_response({"ok": False, "error": "invalid JSON"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"ok": False}, status=400)
+        triggered = False
+        reason = "disabled"
+        if self.handle_gsi_cb is not None:
+            res = self.handle_gsi_cb(payload)
+            if asyncio.iscoroutine(res):
+                res = await res
+            if isinstance(res, tuple):
+                triggered, reason = bool(res[0]), str(res[1])
+            elif res:
+                triggered, reason = True, str(res)
+        return web.json_response({"ok": True, "triggered": triggered, "reason": reason})
+
+    async def _api_autoclip_status(self, _: web.Request) -> web.Response:
+        if self.get_autoclip_status_cb is not None:
+            return web.json_response(self.get_autoclip_status_cb())
+        return web.json_response({
+            "enabled": bool(self.cfg.autoclip.enabled),
+            "gsi_endpoint": f"http://127.0.0.1:{self.cfg.sharing.port}/api/gsi",
+            "events": [],
+        })
+
+    async def _api_autoclip_gsi_config(self, _: web.Request) -> web.Response:
+        text = cs2_gsi_config_text(
+            port=self.cfg.sharing.port,
+            token=self.cfg.autoclip.gsi_token or "vice-gsi-token",
+        )
+        return web.Response(text=text, content_type="text/plain", charset="utf-8")
+
+    async def _api_webcams(self, _: web.Request) -> web.Response:
+        cams = await asyncio.to_thread(list_webcams)
+        return web.json_response({"webcams": cams})
+
+    async def _delete_clip_internal(self, slug: str) -> None:
+        if slug in self._trimming:
+            return
+        p = self._clips.pop(slug, None)
+        _purge_clip_discord(p)
+        if p and p.exists():
+            p.unlink(missing_ok=True)
+        _purge_slug_thumbs(slug)
+        _purge_slug_proxies(slug)
+        (HIGHLIGHTS_DIR / f"{slug}.json").unlink(missing_ok=True)
+        keystore.delete_sidecar(slug)
+        self._meta.pop(slug, None)
+        self._views.pop(slug, None)
+        self._clip_games.pop(slug, None)
+        self.clip_meta.on_clip_deleted(slug)
+        self._forget_share_token(slug)
+        self.playlists.on_clip_deleted(slug)
+        self.editor_project.on_clip_deleted(slug)
+        await self.broadcast({"type": "clip_deleted", "slug": slug})
+
+    async def _api_storage_cleanup(self, _: web.Request) -> web.Response:
+        st = self.cfg.storage
+        # Run cleanup even if triggered manually while auto_cleanup_enabled is toggled on
+        cfg_copy = copy.deepcopy(st)
+        cfg_copy.auto_cleanup_enabled = True
+        deleted = await enforce_storage_quota(
+            dict(self._clips),
+            cfg_copy,
+            self.clip_meta,
+            self._delete_clip_internal,
+        )
+        if deleted:
+            _save_views(self._views)
+            self._save_clip_games()
+            await self._broadcast_playlists()
+        return web.json_response({"ok": True, "deleted": deleted, "count": len(deleted)})
 
     # ── WebSocket ─────────────────────────────────────────────────────────────
 

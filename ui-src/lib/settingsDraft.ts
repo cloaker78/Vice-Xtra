@@ -27,6 +27,8 @@ export interface Draft {
   display: string;
   followMouse: boolean;
   windowCapture: boolean;
+  waylandGameCaptureMode: string;
+  gameOnlyPause: boolean;
   hardwareDecode: boolean;
   closeToTray: boolean;
 
@@ -53,6 +55,9 @@ export interface Draft {
   clipKey: string;
   screenshotKey: string;
   keyOverlayKey: string;
+  micMuteKey: string;
+  micPttKey: string;
+  bookmarkKey: string;
   keyOverlay: boolean;
   keyOverlayPosition: string;
   /** Percent. */
@@ -68,16 +73,48 @@ export interface Draft {
   tagWithGame: boolean;
   autoPlaylist: boolean;
   clipNameTemplate: string;
+  storageAutoCleanup: boolean;
+  storageMaxGb: number;
+  storageMaxAgeDays: number;
+  storageProtectFavorites: boolean;
 
   port: number;
   cloudflareTunnel: boolean;
   shareDiscordFile: boolean;
   discordMaxMb: string;
+  discordWebhookUrl: string;
 
   discordEnabled: boolean;
   discordGameIcons: boolean;
   discordClientId: string;
   discordCustomGames: string;
+
+  autoclipEnabled: boolean;
+  autoclipAudioSpike: boolean;
+  autoclipAudioSpikeDb: number;
+  autoclipGsiEnabled: boolean;
+  autoclipGsiToken: string;
+  autoclipGsiKills: boolean;
+  autoclipGsiHeadshots: boolean;
+  autoclipGsiMultikills: boolean;
+  autoclipGsiRoundWins: boolean;
+  autoclipCooldown: number;
+  autoclipDuration: number;
+
+  hudEnabled: boolean;
+  hudPosition: string;
+  hudScale: number;
+  hudOpacity: number;
+  hudShowMic: boolean;
+  hudShowLayers: boolean;
+  hudShowToasts: boolean;
+
+  webcamEnabled: boolean;
+  webcamDevice: string;
+  webcamPosition: string;
+  webcamScale: number;
+  webcamShape: string;
+  webcamMirror: boolean;
 
   gsrArgs: string;
   checkForUpdates: boolean;
@@ -125,6 +162,10 @@ export function draftFromConfig(config: Config): Draft {
   const ui = (config.ui ?? {}) as Record<string, unknown>;
   const ov = (config.overlay ?? {}) as Record<string, unknown>;
   const v = (config.voice ?? {}) as Record<string, unknown>;
+  const ac = (config.autoclip ?? {}) as Record<string, unknown>;
+  const st = (config.storage ?? {}) as Record<string, unknown>;
+  const hud = (config.hud ?? {}) as Record<string, unknown>;
+  const wc = (config.webcam ?? {}) as Record<string, unknown>;
 
   const resolution = str(r.resolution, '');
   const isPreset = RESOLUTION_PRESETS.some(([value]) => value === resolution);
@@ -144,6 +185,8 @@ export function draftFromConfig(config: Config): Draft {
     display: str(r.display, ''),
     followMouse: Boolean(r.follow_mouse_display),
     windowCapture: Boolean(r.window_capture),
+    waylandGameCaptureMode: str(r.wayland_game_capture_mode, 'portal'),
+    gameOnlyPause: Boolean(r.game_only_pause),
     hardwareDecode: Boolean(ui.hardware_video_decode),
     closeToTray: ui.close_to_tray === true,
 
@@ -179,6 +222,9 @@ export function draftFromConfig(config: Config): Draft {
     // inventing one here would bind a hotkey nobody asked for.
     screenshotKey: str(h.screenshot, ''),
     keyOverlayKey: str(h.key_overlay, ''),
+    micMuteKey: str(h.mic_mute, ''),
+    micPttKey: str(h.mic_ptt, ''),
+    bookmarkKey: str(h.bookmark, ''),
     keyOverlay: Boolean(ov.keys),
     keyOverlayPosition: str(ov.keys_position, 'bottom-left'),
     keyOverlayScale: Math.round(num(ov.keys_scale, 1) * 100),
@@ -196,11 +242,16 @@ export function draftFromConfig(config: Config): Draft {
     tagWithGame: o.tag_clips_with_game !== false,
     autoPlaylist: o.auto_playlist_by_game !== false,
     clipNameTemplate: str(o.clip_name_template, ''),
+    storageAutoCleanup: Boolean(st.auto_cleanup_enabled),
+    storageMaxGb: num(st.max_storage_gb, 50),
+    storageMaxAgeDays: num(st.max_clip_age_days, 0),
+    storageProtectFavorites: st.protect_favorites !== false,
 
     port: num(s.port, 8765),
     cloudflareTunnel: s.cloudflare_tunnel !== false,
     shareDiscordFile: Boolean(s.share_discord_file),
     discordMaxMb: String(num(s.discord_max_mb, 20)),
+    discordWebhookUrl: str(s.discord_webhook_url, ''),
 
     discordEnabled: Boolean(d.enabled),
     discordGameIcons: d.game_icons !== false,
@@ -211,6 +262,33 @@ export function draftFromConfig(config: Config): Draft {
         return `${game.name ?? ''} | ${(game.matches ?? []).join(', ')}`;
       })
       .join('\n'),
+
+    autoclipEnabled: Boolean(ac.enabled),
+    autoclipAudioSpike: Boolean(ac.audio_spike_enabled),
+    autoclipAudioSpikeDb: num(ac.audio_spike_threshold_db, -12),
+    autoclipGsiEnabled: ac.gsi_enabled !== false,
+    autoclipGsiToken: str(ac.gsi_token, 'vice-gsi-token'),
+    autoclipGsiKills: Boolean(ac.gsi_clip_kills),
+    autoclipGsiHeadshots: Boolean(ac.gsi_clip_headshot),
+    autoclipGsiMultikills: ac.gsi_clip_ace !== false,
+    autoclipGsiRoundWins: Boolean(ac.gsi_clip_round_win),
+    autoclipCooldown: num(ac.cooldown, 15),
+    autoclipDuration: num(ac.clip_duration, 25),
+
+    hudEnabled: Boolean(hud.enabled),
+    hudPosition: str(hud.position, 'top-right'),
+    hudScale: Math.round(num(hud.scale, 1) * 100),
+    hudOpacity: Math.round(num(hud.opacity, 0.88) * 100),
+    hudShowMic: hud.show_mic !== false,
+    hudShowLayers: hud.show_layers !== false,
+    hudShowToasts: hud.show_toasts !== false,
+
+    webcamEnabled: Boolean(wc.enabled),
+    webcamDevice: str(wc.device, ''),
+    webcamPosition: str(wc.position, 'bottom-right'),
+    webcamScale: num(wc.size_pct, 20),
+    webcamShape: str(wc.shape, 'rounded'),
+    webcamMirror: wc.mirror !== false,
 
     gsrArgs: str(r.gsr_args, ''),
     checkForUpdates: u.check_on_start !== false,
@@ -251,6 +329,8 @@ export function patchFromDraft(draft: Draft): Record<string, Record<string, unkn
       display: draft.display || null,
       follow_mouse_display: draft.followMouse,
       window_capture: draft.windowCapture,
+      wayland_game_capture_mode: draft.waylandGameCaptureMode,
+      game_only_pause: draft.gameOnlyPause,
       resolution: resolution === false ? null : resolution,
       container: draft.container,
       encoder: draft.encoder,
@@ -277,6 +357,9 @@ export function patchFromDraft(draft: Draft): Record<string, Record<string, unkn
       clip: draft.clipKey,
       screenshot: draft.screenshotKey.trim(),
       key_overlay: draft.keyOverlayKey.trim(),
+      mic_mute: draft.micMuteKey.trim(),
+      mic_ptt: draft.micPttKey.trim(),
+      bookmark: draft.bookmarkKey.trim(),
       clip_presets: draft.clipPresets
         .map(p => ({key: p.key.trim(), duration: Number(p.duration) || 60}))
         .filter(p => p.key || p.duration),
@@ -294,6 +377,43 @@ export function patchFromDraft(draft: Draft): Record<string, Record<string, unkn
       cloudflare_tunnel: draft.cloudflareTunnel,
       share_discord_file: draft.shareDiscordFile,
       discord_max_mb: Number(draft.discordMaxMb),
+      discord_webhook_url: draft.discordWebhookUrl.trim(),
+    },
+    storage: {
+      auto_cleanup_enabled: draft.storageAutoCleanup,
+      max_storage_gb: Number(draft.storageMaxGb) || 50,
+      max_clip_age_days: Number(draft.storageMaxAgeDays) || 0,
+      protect_favorites: draft.storageProtectFavorites,
+    },
+    autoclip: {
+      enabled: draft.autoclipEnabled,
+      audio_spike_enabled: draft.autoclipAudioSpike,
+      audio_spike_threshold_db: Number(draft.autoclipAudioSpikeDb),
+      gsi_enabled: draft.autoclipGsiEnabled,
+      gsi_token: draft.autoclipGsiToken.trim() || 'vice-gsi-token',
+      gsi_clip_kills: draft.autoclipGsiKills,
+      gsi_clip_headshot: draft.autoclipGsiHeadshots,
+      gsi_clip_ace: draft.autoclipGsiMultikills,
+      gsi_clip_round_win: draft.autoclipGsiRoundWins,
+      cooldown: Number(draft.autoclipCooldown) || 15,
+      clip_duration: Number(draft.autoclipDuration) || 25,
+    },
+    hud: {
+      enabled: draft.hudEnabled,
+      position: draft.hudPosition,
+      scale: draft.hudScale / 100,
+      opacity: draft.hudOpacity / 100,
+      show_mic: draft.hudShowMic,
+      show_layers: draft.hudShowLayers,
+      show_toasts: draft.hudShowToasts,
+    },
+    webcam: {
+      enabled: draft.webcamEnabled,
+      device: draft.webcamDevice,
+      position: draft.webcamPosition,
+      size_pct: Number(draft.webcamScale) || 20,
+      shape: draft.webcamShape,
+      mirror: draft.webcamMirror,
     },
     // keys_x and keys_y are left out: they belong to the drag, and the
     // daemon writes them itself.

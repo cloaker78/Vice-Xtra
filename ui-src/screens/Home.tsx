@@ -15,6 +15,7 @@ import {t, tNode} from '../lib/i18n';
 import {ClipCard} from '../components/ClipCard';
 import {Tile, ActionTile} from '../components/Tile';
 import {Modal} from '../components/Modal';
+import {CaptureSourceModal} from '../components/CaptureSourceModal';
 import {IconClips, IconPlaylist, IconSettings} from '../components/Icons';
 
 const ROW_LIMIT = 8;
@@ -56,6 +57,7 @@ export function Home() {
   const [manualCopy, setManualCopy] = useState<string | null>(null);
   const [restartNeeded, setRestartNeeded] = useState(false);
   const [wfMicPrompt, setWfMicPrompt] = useState(false);
+  const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
 
   const clipDuration = (config?.recording?.clip_duration as number | undefined) ?? 20;
   const captureAudio = config?.recording?.capture_audio !== false;
@@ -63,6 +65,7 @@ export function Home() {
   const tunnelOn = Boolean(config?.sharing?.cloudflare_tunnel);
   const gameCapture = Boolean(config?.recording?.window_capture);
   const gameCaptureBlock = gameCaptureBlocked(status);
+  const captureTarget = status.capture_target ?? null;
 
   const recent = useMemo(() => clips.slice(0, ROW_LIMIT), [clips]);
   const mostViewed = useMemo(
@@ -205,6 +208,24 @@ export function Home() {
       onToggle={() => void setGameCapture(!gameCapture)}
     />
   );
+  const captureSourceLabel = captureTarget
+    ? captureTarget.title || captureTarget.display || t('capturePicker.locked')
+    : t('home.chooseWindowDetail');
+  const captureSourceTile = (
+    <button
+      type="button"
+      className={`tile tile-readout${captureTarget ? ' is-on' : ''}`}
+      disabled={status.backend !== 'gpu-screen-recorder'}
+      onClick={() => setSourcePickerOpen(true)}>
+      <span className="tile-badge" aria-hidden="true">
+        <WindowPickIcon />
+      </span>
+      <span className="tile-text">
+        <b>{t('home.chooseWindow')}</b>
+        <span className="tile-mono">{captureSourceLabel}</span>
+      </span>
+    </button>
+  );
   const linkTile = (
     <Tile
       label={t('home.publicLink')}
@@ -298,8 +319,11 @@ export function Home() {
             {linkTile}
             {readoutTile}
           </div>
-          <div className="tile-row tile-row-3">
+          <div className="tile-row tile-row-2">
             {gameCaptureTile}
+            {captureSourceTile}
+          </div>
+          <div className="tile-row tile-row-2">
             {allClipsTile}
             {settingsTile}
           </div>
@@ -395,6 +419,19 @@ export function Home() {
           }>
           <p>{t('home.restartBody')}</p>
         </Modal>
+
+        <CaptureSourceModal
+          open={sourcePickerOpen}
+          onClose={() => setSourcePickerOpen(false)}
+          currentTarget={captureTarget}
+          onChanged={(target, message) => {
+            dispatch({type: 'ws', msg: {type: 'status', capture_target: target}});
+            notify({kind: 'info', title: message, tone: 'accent', holdMs: 3500});
+          }}
+          onError={message =>
+            notify({kind: 'error', title: t('capturePicker.applyFailed'), detail: message, tone: 'error', holdMs: 6000})
+          }
+        />
       </OverlayPortal>
     </div>
         <HomeImages />
@@ -411,6 +448,9 @@ export function Home() {
                 <kbd>{hotkey}</kbd>
               </button>
               {gameCaptureTile}
+            </div>
+            <div className="rail-group">
+              {captureSourceTile}
             </div>
             <div className="rail-pair">
               {micTile}
@@ -593,6 +633,13 @@ const GamepadIcon = () => (
   <svg width="19" height="19" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
     <path d="M7 7h10a5 5 0 0 1 4.9 6l-.8 3.9a2.5 2.5 0 0 1-4.3 1.2L14.5 16h-5l-2.3 2.1a2.5 2.5 0 0 1-4.3-1.2L2.1 13A5 5 0 0 1 7 7z" />
     <path d="M7.5 10.5v3M6 12h3M15.5 11h.01M17.5 13h.01" />
+  </svg>
+);
+
+const WindowPickIcon = () => (
+  <svg width="19" height="19" viewBox="0 0 24 24" {...stroke} aria-hidden="true">
+    <rect x="3" y="4" width="18" height="15" rx="2.5" />
+    <path d="M3 9h18M8 6.5h.01M11 6.5h.01" />
   </svg>
 );
 

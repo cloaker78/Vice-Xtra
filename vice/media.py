@@ -141,11 +141,17 @@ async def probe_media_detailed(path: Path) -> tuple[Optional[dict], str]:
                 return None, reason
     audio = [s for s in data.get("streams", []) if s.get("codec_type") == "audio"]
     audio_tracks = []
+    _generic_handlers = {"soundhandler", "core media audio", "audiohandler"}
     for index, stream in enumerate(audio):
         tags = {k.lower(): v for k, v in stream.get("tags", {}).items()}
+        raw_title = str(tags.get("title", "")).strip()
+        if not raw_title:
+            handler = str(tags.get("handler_name", "")).strip()
+            if handler and handler.lower() not in _generic_handlers:
+                raw_title = handler
         audio_tracks.append({
             "index": index,
-            "title": str(tags.get("title", ""))[:200],
+            "title": raw_title[:200],
             "language": str(tags.get("language", ""))[:32],
             "channels": int(stream.get("channels") or 0),
         })

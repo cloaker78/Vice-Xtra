@@ -1,3 +1,4 @@
+import {api} from '../lib/api';
 import {formatBytes} from '../lib/format';
 // Aliased: this file uses `t` as a local for times and tracks throughout.
 import {t as translate} from '../lib/i18n';
@@ -111,6 +112,7 @@ export interface EditorEngine {
   duplicate: () => void;
   remove: () => void;
   addTrack: (type: 'video' | 'audio') => void;
+  addAudioAsset: (asset: {id: string; name: string; duration: number}) => void;
   reset: () => void;
   select: (id: string | null) => void;
   inspectorChange: (field: string, value: string | number | boolean) => void;
@@ -133,6 +135,33 @@ export function createEditorEngine(deps: EditorDeps): EditorEngine {
   let redoStack: string[] = [];
   let tab: EdTab = 'library';
   let query = '';
+  const waveformCache = new Map<string, number[]>();
+  const waveformInFlight = new Set<string>();
+
+  function requestWaveform(slug: string, stream: number) {
+    const key = `${slug}:${stream}`;
+    if (waveformCache.has(key) || waveformInFlight.has(key)) return;
+    waveformInFlight.add(key);
+    void api
+      .clipWaveform(slug, stream, 120)
+      .then(res => {
+        waveformCache.set(key, res.peaks);
+        if (mounted) renderTimeline();
+      })
+      .catch(() => {})
+      .finally(() => waveformInFlight.delete(key));
+  }
+
+  function guessLayerColor(title: string, idx: number): string {
+    const low = title.toLowerCase();
+    if (low.includes('discord') || low.includes('voice')) return '#a855f7';
+    if (low.includes('mic')) return '#ef4444';
+    if (low.includes('game')) return '#22c55e';
+    if (low.includes('music')) return '#f59e0b';
+    if (low.includes('sfx') || low.includes('clip')) return '#ec4899';
+    const palette = ['#60a5fa', '#22c55e', '#a855f7', '#f59e0b', '#ec4899'];
+    return palette[idx % palette.length];
+  }
   let mounted = false;
   let box: EditorContainers | null = null;
   let preparingNow = false;
@@ -460,26 +489,96 @@ export function createEditorEngine(deps: EditorDeps): EditorEngine {
   function detachAudio() {
     const it = selItem();
     if (!it || it.kind !== 'clip' || it.muted) return;
-    const streams = clipOf(it)?.audio_tracks;
-    if (!streams?.length) return;
+    const allStreams = clipOf(it)?.audio_tracks;
+    if (!allStreams?.length) return;
+    const firstTitle = (allStreams[0]?.title || '').trim().toLowerCase();
+    const hasCombinedFirst =
+      allStreams.length > 1 &&
+      (firstTitle.startsWith('combined') || firstTitle === 'mix' || firstTitle.includes('combined'));
+    // When Track 0 is a Combined Mix alongside isolated layer tracks, detach the
+    // isolated layers all unmuted so users can immediately mix Game / Discord / Mic
+    // without doubling Track 0.
+    const streams = hasCombinedFirst ? allStreams.slice(1) : allStreams;
     begin();
     it.muted = true;
     let first: EdItem | null = null;
-    for (const stream of streams) {
-      // Keep detached streams aligned even when an existing lane is occupied.
-      let lane = project!.tracks.find(t => t.type === 'audio' && !project!.items.some(
-        other => other.trackId === t.id && other.start < it.start + it.dur &&
-          other.start + other.dur > it.start));
+    streams.forEach((stream, idx) => {
+      const niceLabel = (stream.title || `A${idx + 1}`).slice(0, 20);
+      const color = guessLayerColor(stream.title || '', idx);
+      let lane = project!.tracks.find(
+        t =>
+          t.type === 'audio' &&
+          !project!.items.some(
+            other =>
+              other.trackId === t.id &&
+              other.start < it.start + it.dur &&
+              other.start + other.dur > it.start,
+          ),
+      );
       if (!lane) {
-        lane = {id: uid(), type: 'audio', label: `A${project!.tracks.filter(t => t.type === 'audio').length + 1}`};
+        lane = {
+          id: uid(),
+          type: 'audio',
+          label: niceLabel,
+          color,
+        };
         project!.tracks.push(lane);
+      } else if (/^A\d+$/.test(lane.label)) {
+        lane.label = niceLabel;
+        lane.color = color;
       }
-      const audio = insert({id: uid(), kind: 'audio', trackId: lane.id,
-        clipId: it.clipId, start: it.start, dur: it.dur, offset: it.offset || 0,
-        audioStream: stream.index, volume: 1, muted: stream.index !== 0});
+      const audio = insert({
+        id: uid(),
+        kind: 'audio',
+        trackId: lane.id,
+        clipId: it.clipId,
+        start: it.start,
+        dur: it.dur,
+        offset: it.offset || 0,
+        audioStream: stream.index,
+        volume: 1,
+        muted: false,
+      });
       first ??= audio;
-    }
+    });
     sel = first!.id;
+    commit();
+  }
+
+  function addAudioAsset(asset: {id: string; name: string; duration: number}) {
+    if (!project) return;
+    begin();
+    const dur = Math.max(0.5, round(asset.duration || 5));
+    const startAt = round(playhead);
+    let lane = project.tracks.find(
+      t =>
+        t.type === 'audio' &&
+        !project!.items.some(
+          other =>
+            other.trackId === t.id &&
+            other.start < startAt + dur &&
+            other.start + other.dur > startAt,
+        ),
+    );
+    if (!lane) {
+      const n = project.tracks.filter(t => t.type === 'audio').length + 1;
+      lane = {id: uid(), type: 'audio', label: `Music ${n}`, color: '#f59e0b'};
+      project.tracks.push(lane);
+    }
+    const itemNew = insert({
+      id: uid(),
+      kind: 'audio',
+      trackId: lane.id,
+      audioAssetId: asset.id,
+      audioAssetName: asset.name,
+      start: startAt,
+      dur,
+      offset: 0,
+      audioStream: 0,
+      volume: 0.8,
+      muted: false,
+    });
+    sel = itemNew.id;
     commit();
   }
 
@@ -863,9 +962,19 @@ export function createEditorEngine(deps: EditorDeps): EditorEngine {
     states.forEach(st => {
       if (!st) return;
       const {it, cur, prev} = st;
+      cur.playbackRate = it.speed ?? 1;
       cur.style.opacity = '';
-      cur.style.filter = '';
-      cur.style.transform = '';
+      const f = it.filters;
+      const cssFilters: string[] = [];
+      if (f) {
+        if (f.brightness) cssFilters.push(`brightness(${(1 + f.brightness).toFixed(2)})`);
+        if (f.contrast && Math.abs(f.contrast - 1) > 0.01) cssFilters.push(`contrast(${f.contrast.toFixed(2)})`);
+        if (f.saturation !== undefined && Math.abs(f.saturation - 1) > 0.01)
+          cssFilters.push(`saturate(${f.saturation.toFixed(2)})`);
+        if (f.blur && f.blur > 0.1) cssFilters.push(`blur(${f.blur.toFixed(1)}px)`);
+      }
+      cur.style.filter = cssFilters.join(' ');
+      cur.style.transform = f?.zoom && f.zoom > 1.005 ? `scale(${f.zoom.toFixed(2)})` : '';
       if (prev) {
         prev.style.transform = '';
         prev.style.filter = '';
@@ -927,11 +1036,30 @@ export function createEditorEngine(deps: EditorDeps): EditorEngine {
   function syncAudio(t: number) {
     const active = new Set<string>();
     const audible: HTMLAudioElement[] = [];
+    const audioTrackMap = new Map(
+      project!.tracks.filter(tr => tr.type === 'audio').map(tr => [tr.id, tr]),
+    );
+    const anySolo = Array.from(audioTrackMap.values()).some(tr => tr.solo);
+
     project!.items.forEach(it => {
-      if (it.kind !== 'audio' || it.muted || (it.volume ?? 1) === 0) return;
-      if (t < it.start || t >= it.start + it.dur || missing.has(it.clipId!)) return;
-      const clip = clipOf(it);
-      if (!clip) return;
+      if (it.kind !== 'audio' || it.muted) return;
+      const tr = audioTrackMap.get(it.trackId);
+      if (tr?.muted || (anySolo && !tr?.solo)) return;
+      const effVol = (it.volume ?? 1) * (it.gain ?? 1) * (tr?.volume ?? 1);
+      if (effVol <= 0.001) return;
+      if (t < it.start || t >= it.start + it.dur) return;
+
+      let url = '';
+      if (it.audioAssetId) {
+        url = `/api/audio-library/${encodeURIComponent(it.audioAssetId)}`;
+      } else {
+        if (!it.clipId || missing.has(it.clipId)) return;
+        const clip = clipOf(it);
+        if (!clip) return;
+        const revision = new URL(clip.video_url, window.location.href).search;
+        url = `/api/clips/${encodeURIComponent(clip.slug)}/audio/${it.audioStream ?? 0}${revision}`;
+      }
+
       active.add(it.id);
       let a = audioPool[it.id];
       if (!a) {
@@ -947,11 +1075,16 @@ export function createEditorEngine(deps: EditorDeps): EditorEngine {
         });
         audioPool[it.id] = a;
       }
-      const revision = new URL(clip.video_url, window.location.href).search;
-      const url = `/api/clips/${encodeURIComponent(clip.slug)}/audio/${it.audioStream ?? 0}${revision}`;
       if (a.getAttribute('src') !== url) a.src = url;
-      a.volume = Math.max(0, Math.min(1, it.volume ?? 1));
-      seekVideo(a, (it.offset || 0) + (t - it.start), playTol());
+      const localT = t - it.start;
+      let env = 1;
+      if (it.fadeIn && it.fadeIn > 0 && localT < it.fadeIn) env *= Math.max(0, localT / it.fadeIn);
+      if (it.fadeOut && it.fadeOut > 0 && localT > it.dur - it.fadeOut)
+        env *= Math.max(0, (it.dur - localT) / it.fadeOut);
+      a.volume = Math.max(0, Math.min(1, effVol * env));
+      const spd = it.speed ?? 1;
+      a.playbackRate = spd;
+      seekVideo(a, (it.offset || 0) + localT * spd, playTol());
       audible.push(a);
     });
     audioWaiting = audible.some(a => a.readyState < 2 && !a.error);
@@ -1085,11 +1218,31 @@ export function createEditorEngine(deps: EditorDeps): EditorEngine {
   function inspectorChange(field: string, value: string | number | boolean) {
     const it = selItem();
     if (!it) return;
-    if (it.kind === 'audio' && ['audioStream', 'volume', 'muted'].includes(field)) {
+    if (
+      it.kind === 'audio' &&
+      ['audioStream', 'volume', 'gain', 'muted', 'fadeIn', 'fadeOut', 'speed'].includes(field)
+    ) {
       begin();
       if (field === 'muted') it.muted = Boolean(value);
       else if (field === 'audioStream') it.audioStream = Number(value);
-      else it.volume = Math.max(0, Math.min(1, Number(value)));
+      else if (field === 'volume') it.volume = Math.max(0, Math.min(1, Number(value)));
+      else if (field === 'gain') it.gain = Math.max(0, Math.min(2, Number(value)));
+      else if (field === 'fadeIn') it.fadeIn = Math.max(0, Math.min(it.dur, Number(value)));
+      else if (field === 'fadeOut') it.fadeOut = Math.max(0, Math.min(it.dur, Number(value)));
+      else if (field === 'speed') it.speed = Math.max(0.25, Math.min(4, Number(value)));
+      commit();
+      return;
+    }
+    if (it.kind === 'clip' && (field === 'speed' || field === 'muted' || field === 'resetFilters' || field.startsWith('filter:'))) {
+      begin();
+      if (field === 'muted') it.muted = Boolean(value);
+      else if (field === 'speed') it.speed = Math.max(0.25, Math.min(4, Number(value)));
+      else if (field === 'resetFilters') delete it.filters;
+      else {
+        const key = field.slice('filter:'.length);
+        it.filters = {...(it.filters ?? {})};
+        (it.filters as Record<string, unknown>)[key] = key === 'vignette' ? Boolean(value) : Number(value);
+      }
       commit();
       return;
     }
@@ -1276,18 +1429,38 @@ export function createEditorEngine(deps: EditorDeps): EditorEngine {
     const name = c ? clipTitle(c) : it.clipId || '';
 
     if (it.kind === 'audio') {
-      const stream = c?.audio_tracks?.find(track => track.index === (it.audioStream ?? 0));
-      const title = stream?.title || translate('editor.recordedTrack', {number: (it.audioStream ?? 0) + 1});
-      const bars = waveBars(waveSeed(it.clipId || ''), Math.max(16, Math.round(it.dur * 3)));
+      const streamIdx = it.audioStream ?? 0;
+      const stream = c?.audio_tracks?.find(track => track.index === streamIdx);
+      const labelText = it.audioAssetId
+        ? it.audioAssetName || it.audioAssetId
+        : `${name} · ${stream?.title || translate('editor.recordedTrack', {number: streamIdx + 1})}`;
+      let bars: number[];
+      if (c && !it.audioAssetId) {
+        const wkey = `${c.slug}:${streamIdx}`;
+        const real = waveformCache.get(wkey);
+        if (real && real.length > 0) {
+          const totalDur = Math.max(0.1, c.duration || it.dur);
+          const a = Math.max(0, Math.floor(((it.offset || 0) / totalDur) * real.length));
+          const b = Math.max(a + 1, Math.min(real.length, Math.ceil((((it.offset || 0) + it.dur) / totalDur) * real.length)));
+          bars = real.slice(a, b).map(v => Math.max(0.08, v));
+        } else {
+          requestWaveform(c.slug, streamIdx);
+          bars = waveBars(waveSeed(it.clipId || ''), Math.max(16, Math.round(it.dur * 3)));
+        }
+      } else {
+        bars = waveBars(waveSeed(it.audioAssetId || it.clipId || ''), Math.max(16, Math.round(it.dur * 3)));
+      }
       const rects = bars
         .map(
           (b, i) =>
             `<rect x="${i * 3}" y="${(10 - b * 8).toFixed(2)}" width="2" height="${(b * 16).toFixed(2)}" rx="1" fill="currentColor"/>`,
         )
         .join('');
-      return `<div class="ed-item ed-item-audio${selCls}${miss}" data-muted="${Boolean(it.muted)}" ${base}>
+      const trColor = project?.tracks.find(t => t.id === it.trackId)?.color;
+      const colorStyle = trColor ? `;border-left:3px solid ${escAttr(trColor)}` : '';
+      return `<div class="ed-item ed-item-audio${selCls}${miss}" data-muted="${Boolean(it.muted)}" data-item="${escAttr(it.id)}" style="left:${left}px;width:${w}px${colorStyle}">
       <svg class="ed-wave" viewBox="0 0 ${bars.length * 3} 20" preserveAspectRatio="none">${rects}</svg>
-      <span class="ed-item-name">${escHtml(name)} · ${escHtml(title)}</span>
+      <span class="ed-item-name">${escHtml(labelText)}</span>
       <div class="ed-handle l" data-handle="l"><div class="ed-handle-bar"></div></div>
       <div class="ed-handle r" data-handle="r"><div class="ed-handle-bar"></div></div>
     </div>`;
@@ -1365,10 +1538,20 @@ export function createEditorEngine(deps: EditorDeps): EditorEngine {
         const rendered = laneItems.map(itemHTML).join('');
         const junctions =
           tr.type === 'video' ? laneItems.filter(i => i.trans).map(junctionHTML).join('') : '';
+        const msControls =
+          tr.type === 'audio'
+            ? `<div class="viewer-mixer-ms" style="margin-top:2px">
+                <button type="button" class="viewer-ms-btn mute" data-rail-mute="${escAttr(tr.id)}" data-active="${tr.muted ? 'true' : 'false'}" title="${escAttr(translate('audioTray.muteTrack'))}">M</button>
+                <button type="button" class="viewer-ms-btn solo" data-rail-solo="${escAttr(tr.id)}" data-active="${tr.solo ? 'true' : 'false'}" title="${escAttr(translate('audioTray.soloTrack'))}">S</button>
+              </div>`
+            : `<span class="ed-rail-type">${tr.type.toUpperCase()}</span>`;
+        const dotHtml = tr.color
+          ? `<span class="atray-dot" style="background:${escAttr(tr.color)};margin-right:4px"></span>`
+          : '';
         return `<div class="ed-track-row">
       <div class="ed-rail ${tr.type}" data-rail="${escAttr(tr.id)}" title="${escAttr(translate('editor.trackOptionsHint'))}">
-        <span class="ed-rail-label">${escHtml(tr.label)}</span>
-        <span class="ed-rail-type">${tr.type.toUpperCase()}</span>
+        <span class="ed-rail-label" style="display:flex;align-items:center">${dotHtml}${escHtml(tr.label)}</span>
+        ${msControls}
       </div>
       <div class="ed-lane ${tr.type}" data-lane="${escAttr(tr.id)}" style="width:${totalW}px">
         ${rendered}${junctions}
@@ -1422,6 +1605,30 @@ export function createEditorEngine(deps: EditorDeps): EditorEngine {
 
     box.timelineCanvas.querySelectorAll<HTMLElement>('.ed-rail').forEach(rail => {
       rail.addEventListener('contextmenu', e => openTrackMenu(e, rail.dataset.rail!));
+    });
+
+    box.timelineCanvas.querySelectorAll<HTMLButtonElement>('[data-rail-mute]').forEach(btn => {
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        const tid = btn.dataset.railMute!;
+        const tr = project?.tracks.find(t => t.id === tid);
+        if (!tr) return;
+        begin();
+        tr.muted = !tr.muted;
+        commit();
+      });
+    });
+
+    box.timelineCanvas.querySelectorAll<HTMLButtonElement>('[data-rail-solo]').forEach(btn => {
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        const tid = btn.dataset.railSolo!;
+        const tr = project?.tracks.find(t => t.id === tid);
+        if (!tr) return;
+        begin();
+        tr.solo = !tr.solo;
+        commit();
+      });
     });
 
     box.timelineCanvas.querySelectorAll<HTMLElement>('.ed-lane').forEach(lane => {
@@ -2075,6 +2282,7 @@ export function createEditorEngine(deps: EditorDeps): EditorEngine {
     duplicate,
     remove,
     addTrack,
+    addAudioAsset,
     reset,
     select,
     inspectorChange,

@@ -228,9 +228,10 @@ install_pkgs_pacman() {
         fi
     fi
 
-    # The keyboard overlay draws with GTK 3, and needs layer-shell to stay
-    # above a game on Wayland. Optional: everything else works without it.
-    for p in python-gobject python-cairo gtk-layer-shell; do
+    # The keyboard overlay & in-game HUD draw with GTK 3, and need layer-shell
+    # to stay above a game on Wayland. PipeWire/v4l-utils power multi-track
+    # audio layering and optional facecam detection on CachyOS / Arch.
+    for p in python-gobject python-cairo gtk-layer-shell pipewire-pulse wireplumber v4l-utils; do
         if pacman_repo_has_package "$p"; then
             pkgs+=("$p")
         fi
@@ -737,7 +738,9 @@ install_cloudflared() {
     local _cf_arch
     case "$PKG" in
         pacman)
-            if command -v yay &>/dev/null; then
+            if pacman_repo_has_package cloudflared; then
+                sudo pacman -S --needed --noconfirm cloudflared && _cf_ok=true
+            elif command -v yay &>/dev/null; then
                 yay -S --noconfirm cloudflared && _cf_ok=true
             elif command -v paru &>/dev/null; then
                 paru -S --noconfirm cloudflared && _cf_ok=true

@@ -54,6 +54,9 @@ class HotkeyListener:
     def __init__(self) -> None:
         self._bindings: dict[str, list[AsyncCallback]] = {}
         self._double_bindings: dict[str, list[AsyncCallback]] = {}
+        # Hold/release bindings for Push-to-Talk: key -> list[(on_down, on_up)]
+        self._hold_bindings: dict[str, list[tuple[AsyncCallback, AsyncCallback]]] = {}
+        self._active_holds: set[str] = set()
         # One (device, listener task) per device path, supervised for
         # hotplug. The device handle is kept so stop()/reaping can close
         # it even when the task never got to run.
@@ -94,10 +97,18 @@ class HotkeyListener:
         """
         self._double_bindings.setdefault(normalize_combo(key_name), []).append(callback)
 
+    def on_hold(self, key_name: str, on_down: AsyncCallback, on_up: AsyncCallback) -> None:
+        """Register press-and-release callbacks (e.g. for Push-to-Talk)."""
+        canon = normalize_combo(key_name)
+        if canon:
+            self._hold_bindings.setdefault(canon, []).append((on_down, on_up))
+
     def clear_bindings(self) -> None:
         """Remove all hotkey bindings and cancel pending single-tap timers."""
         self._bindings.clear()
         self._double_bindings.clear()
+        self._hold_bindings.clear()
+        self._active_holds.clear()
         for t in self._pending.values():
             t.cancel()
         self._pending.clear()
@@ -196,17 +207,25 @@ class HotkeyListener:
                 for key_name in pressed:
                     if key_name in MODIFIER_KEYS:
                         # Track held modifiers so the next main-key press can be
-                        # matched as a combo. Modifiers never fire on their own.
+                        # matched as a combo. Modifiers can also be hold-bound
+                        # (e.g. Left Alt / Right Ctrl as Push-to-Talk).
                         canon = MODIFIER_CANON.get(key_name, key_name)
                         if key_event.keystate == key_event.key_down:
                             self._held_mods.add(canon)
+                            await self._handle_hold(canon, True)
                         elif key_event.keystate == key_event.key_up:
                             self._held_mods.discard(canon)
+                            await self._handle_hold(canon, False)
+                        continue
+                    if key_event.keystate == key_event.key_up:
+                        await self._handle_hold(key_name, False)
                         continue
                     # key_down = 1
                     if key_event.keystate != key_event.key_down:
                         continue
-                    await self._handle_press(self._combo_for(key_name))
+                    combo = self._combo_for(key_name)
+                    await self._handle_hold(combo, True)
+                    await self._handle_press(combo)
         except OSError as exc:
             log.warning(
                 "Device %s disconnected: %s, will reattach when it returns",
@@ -226,6 +245,24 @@ class HotkeyListener:
         if not self._held_mods:
             return key_name
         return normalize_combo("+".join((*self._held_mods, key_name)))
+
+    async def _handle_hold(self, key_name: str, down: bool) -> None:
+        if down:
+            callbacks = self._hold_bindings.get(key_name)
+            if not callbacks or key_name in self._active_holds:
+                return
+            self._active_holds.add(key_name)
+            for on_down, _ in callbacks:
+                asyncio.create_task(_safe_call(on_down, key_name))
+            return
+
+        # Releasing a key ends any active hold whose main key or exact key matches.
+        for active_key in list(self._active_holds):
+            parts = active_key.split("+")
+            if active_key == key_name or parts[-1] == key_name:
+                self._active_holds.discard(active_key)
+                for _, on_up in self._hold_bindings.get(active_key, ()):
+                    asyncio.create_task(_safe_call(on_up, active_key))
 
     async def _handle_press(self, key_name: str) -> None:
         has_single = bool(self._bindings.get(key_name))

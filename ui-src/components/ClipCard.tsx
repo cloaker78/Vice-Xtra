@@ -42,11 +42,17 @@ export function ClipCard({
   isNew,
   actions = {},
   draggable,
+  selectable,
+  selected,
+  onToggleSelect,
 }: {
   clip: Clip;
   isNew?: boolean;
   actions?: ClipActions;
   draggable?: boolean;
+  selectable?: boolean;
+  selected?: boolean;
+  onToggleSelect?: (slug: string) => void;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const releaseTimer = useRef<number | undefined>(undefined);
@@ -127,12 +133,19 @@ export function ClipCard({
         if (renaming) return;
         const target = e.target as HTMLElement;
         if (target.closest('button, a, input, textarea, .clip-name')) return;
+        if (selectable && onToggleSelect) {
+          onToggleSelect(clip.slug);
+          return;
+        }
         actions.onOpen?.(clip);
       }}>
       <button
         type="button"
         className="clip-thumb"
-        onClick={() => actions.onOpen?.(clip)}
+        onClick={() => {
+          if (selectable && onToggleSelect) onToggleSelect(clip.slug);
+          else actions.onOpen?.(clip);
+        }}
         onPointerEnter={attachPreview}
         onPointerLeave={releasePreview}
         aria-label={t('card.openTitle', {name: clipTitle(clip)})}>
@@ -160,7 +173,22 @@ export function ClipCard({
             </span>
           ) : null}
           {isNew ? <span className="clip-badge clip-badge-new">{t('common.new')}</span> : null}
+          {clip.favorite ? <span className="card-badge-star" title={t('clips.favorite')}>★</span> : null}
+          {(clip.audio_tracks?.length ?? 0) > 1 ? (
+            <span className="card-badge-tracks mono" title={t('audioTray.multiTrackBadge')}>
+              {clip.audio_tracks!.length}T
+            </span>
+          ) : null}
         </span>
+
+        {selectable ? (
+          <span
+            className="card-select-check"
+            data-selected={selected ? 'true' : 'false'}
+            aria-hidden="true">
+            {selected ? '✓' : ''}
+          </span>
+        ) : null}
 
         {clip.duration && !broken ? (
           <span className="clip-duration">{formatDuration(Math.round(clip.duration), true)}</span>
@@ -204,6 +232,15 @@ export function ClipCard({
           </span>
           {clip.views ? <span className="clip-views">{t('card.views', {count: clip.views})}</span> : null}
         </div>
+        {clip.tags && clip.tags.length > 0 ? (
+          <div className="viewer-tags-row" style={{marginTop: 4}}>
+            {clip.tags.slice(0, 4).map(tag => (
+              <span key={tag} className="viewer-tag-chip" style={{fontSize: '0.68rem'}}>
+                #{tag}
+              </span>
+            ))}
+          </div>
+        ) : null}
 
         {hasActions(actions) ? (
           <div className="clip-actions">

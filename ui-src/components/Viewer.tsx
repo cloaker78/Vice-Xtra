@@ -21,6 +21,7 @@ import {GameTagModal} from './GameTagModal';
 import {KeyOverlay} from './KeyOverlay';
 import type {KeyInterval} from '../lib/keyLayout';
 import {InlineRename} from './InlineRename';
+import {ViewerAudioMixer} from './ViewerAudioMixer';
 import {t, tNode} from '../lib/i18n';
 
 /** Cycled by index as highlights are added, so a clip's marks stay distinct. */
@@ -149,9 +150,17 @@ export function Viewer(props: ViewerProps) {
   const failed = useVideoFailure(videoRef, mounted);
   const [keysShown, setKeysShown] = useState(storedKeysShown);
   const [keyIntervals, setKeyIntervals] = useState<KeyInterval[] | null>(null);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const [looping, setLooping] = useState(false);
+  const [mixerOpen, setMixerOpen] = useState(false);
+  const [mixerActive, setMixerActive] = useState(false);
+  const [tagDraft, setTagDraft] = useState('');
+  const [gifBusy, setGifBusy] = useState(false);
+  const [webhookBusy, setWebhookBusy] = useState(false);
 
   const index = clip ? clips.findIndex(c => c.slug === clip.slug) : -1;
   const open = props.clip !== null;
+  const trackCount = clip?.audio_tracks?.length ?? 0;
 
   // Attach the source only when it actually changes. Stepping back to the clip
   // already loaded must not reload it, because a fresh load is what counts as
@@ -211,13 +220,103 @@ export function Viewer(props: ViewerProps) {
 
   // Applied on every render rather than only on change: attaching a new source
   // resets the element's own volume, so a clip stepped to at 20% would come
-  // back at full blast.
+  // back at full blast. When the multi-track audio mixer is active, mute the
+  // video element itself so the per-track WebAudio mixer owns audio output.
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
     video.volume = volume;
-    video.muted = muted;
+    video.muted = muted || mixerActive;
+    video.playbackRate = playbackRate;
+    video.loop = looping;
   });
+
+  useEffect(() => {
+    if (!open) {
+      setMixerOpen(false);
+      setMixerActive(false);
+    }
+  }, [open]);
+
+  const stepFrame = useCallback((frames: number) => {
+    const video = videoRef.current;
+    if (!video || !Number.isFinite(video.duration)) return;
+    video.pause();
+    const dt = frames / 60;
+    seekTo(video, Math.max(0, Math.min(video.duration, video.currentTime + dt)));
+  }, []);
+
+  const toggleFavorite = useCallback(async () => {
+    if (!clip) return;
+    try {
+      const res = await api.setClipFavorite(clip.slug, !clip.favorite);
+      props.notify(
+        res.favorite ? t('clips.favoritedToast') : t('clips.unfavoritedToast'),
+        clipTitle(clip),
+        'accent',
+      );
+    } catch (err) {
+      props.notify(t('clips.errFavorite'), (err as Error).message, 'error');
+    }
+  }, [clip, props]);
+
+  const addTag = useCallback(async () => {
+    if (!clip) return;
+    const tag = tagDraft.trim();
+    if (!tag) return;
+    const next = Array.from(new Set([...(clip.tags ?? []), tag]));
+    setTagDraft('');
+    try {
+      await api.setClipTags(clip.slug, {tags: next});
+    } catch (err) {
+      props.notify(t('clips.errTags'), (err as Error).message, 'error');
+    }
+  }, [clip, tagDraft, props]);
+
+  const removeTag = useCallback(
+    async (tag: string) => {
+      if (!clip) return;
+      const next = (clip.tags ?? []).filter(x => x !== tag);
+      try {
+        await api.setClipTags(clip.slug, {tags: next});
+      } catch (err) {
+        props.notify(t('clips.errTags'), (err as Error).message, 'error');
+      }
+    },
+    [clip, props],
+  );
+
+  const exportGif = useCallback(async () => {
+    if (!clip || gifBusy) return;
+    setGifBusy(true);
+    try {
+      const video = videoRef.current;
+      const dur = video && Number.isFinite(video.duration) ? video.duration : (clip.duration ?? 10);
+      const start = Math.max(0, (video?.currentTime ?? 0) > dur - 2 ? 0 : (video?.currentTime ?? 0));
+      const end = Math.min(dur, start + 10);
+      const res = await api.exportClipGif(clip.slug, {start, end, fps: 15, width: 540});
+      if (!res.ok) throw new Error(res.error || t('viewer.errGif'));
+      props.notify(t('viewer.gifSaved'), res.name, 'accent');
+    } catch (err) {
+      props.notify(t('viewer.errGif'), (err as Error).message, 'error');
+    } finally {
+      setGifBusy(false);
+    }
+  }, [clip, gifBusy, props]);
+
+  const sendWebhook = useCallback(async () => {
+    if (!clip || webhookBusy) return;
+    setWebhookBusy(true);
+    try {
+      const res = await api.sendClipWebhook(clip.slug);
+      if (!res.ok) throw new Error(res.error || t('viewer.errWebhook'));
+      props.notify(t('viewer.webhookSent'), clipTitle(clip), 'accent');
+    } catch (err) {
+      props.notify(t('viewer.errWebhook'), (err as Error).message, 'error');
+    } finally {
+      setWebhookBusy(false);
+    }
+  }, [clip, webhookBusy, props]);
 
   // Expanding is a layout change inside the Vice window, not the Fullscreen
   // API. QtWebEngine ships with fullscreen support off, so requestFullscreen
@@ -428,11 +527,17 @@ export function Viewer(props: ViewerProps) {
       } else if (e.key === 'm' || e.key === 'M') {
         e.preventDefault();
         toggleMuted();
+      } else if (e.key === ',') {
+        e.preventDefault();
+        stepFrame(-1);
+      } else if (e.key === '.') {
+        e.preventDefault();
+        stepFrame(1);
       }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [open, closing, trimOpen, step, addHighlight, toggleExpanded, saveFrame, toggleMuted, toggle]);
+  }, [open, closing, trimOpen, step, addHighlight, toggleExpanded, saveFrame, toggleMuted, toggle, stepFrame]);
 
   if (!mounted || !clip) return null;
 
@@ -571,6 +676,17 @@ export function Viewer(props: ViewerProps) {
               disabled={index < 0 || index >= clips.length - 1}
               aria-label={t('viewer.nextClip')}>
               <Chevron dir="right" />
+            </button>
+            <button
+              type="button"
+              className="viewer-nav"
+              onClick={() => void toggleFavorite()}
+              aria-pressed={Boolean(clip.favorite)}
+              title={clip.favorite ? t('clips.unfavorite') : t('clips.favorite')}
+              aria-label={clip.favorite ? t('clips.unfavorite') : t('clips.favorite')}>
+              <span style={{color: clip.favorite ? '#facc15' : 'inherit', fontSize: '15px'}}>
+                {clip.favorite ? '★' : '☆'}
+              </span>
             </button>
             <button
               type="button"
@@ -727,6 +843,104 @@ export function Viewer(props: ViewerProps) {
                 />
               ))}
             </div>
+
+            <div className="viewer-pro-bar">
+              <button
+                type="button"
+                className="btn btn-quiet btn-sm"
+                title={t('viewer.prevFrame')}
+                onClick={() => stepFrame(-1)}>
+                -1f
+              </button>
+              <button
+                type="button"
+                className="btn btn-quiet btn-sm"
+                title={t('viewer.nextFrame')}
+                onClick={() => stepFrame(1)}>
+                +1f
+              </button>
+              <select
+                className="viewer-speed-select mono"
+                aria-label={t('viewer.speed')}
+                value={playbackRate}
+                onChange={e => setPlaybackRate(Number(e.target.value))}>
+                <option value={0.25}>0.25x</option>
+                <option value={0.5}>0.5x</option>
+                <option value={0.75}>0.75x</option>
+                <option value={1}>1x</option>
+                <option value={1.25}>1.25x</option>
+                <option value={1.5}>1.5x</option>
+                <option value={2}>2x</option>
+              </select>
+              <button
+                type="button"
+                className={looping ? 'btn btn-sm' : 'btn btn-quiet btn-sm'}
+                aria-pressed={looping}
+                onClick={() => setLooping(v => !v)}>
+                {t('viewer.loop')}
+              </button>
+              {trackCount > 0 ? (
+                <button
+                  type="button"
+                  className={mixerOpen ? 'btn btn-sm' : 'btn btn-quiet btn-sm'}
+                  aria-pressed={mixerOpen}
+                  onClick={() => setMixerOpen(v => !v)}>
+                  {t('audioTray.mixerBtn', {count: trackCount})}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="btn btn-quiet btn-sm"
+                disabled={gifBusy || clip.unreadable}
+                onClick={() => void exportGif()}>
+                {gifBusy ? t('viewer.exportingGif') : t('viewer.exportGif')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-quiet btn-sm"
+                disabled={webhookBusy || clip.unreadable}
+                onClick={() => void sendWebhook()}>
+                {webhookBusy ? t('viewer.sendingWebhook') : t('viewer.sendDiscordWebhook')}
+              </button>
+            </div>
+
+            <div className="viewer-tags-row">
+              {(clip.tags ?? []).map(tag => (
+                <span key={tag} className="viewer-tag-chip">
+                  #{tag}
+                  <button
+                    type="button"
+                    aria-label={t('clips.removeTag')}
+                    onClick={() => void removeTag(tag)}>
+                    ×
+                  </button>
+                </span>
+              ))}
+              <input
+                type="text"
+                className="viewer-tag-input"
+                placeholder={t('clips.addTagPlaceholder')}
+                value={tagDraft}
+                onChange={e => setTagDraft(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void addTag();
+                  }
+                }}
+              />
+            </div>
+
+            {mixerOpen && trackCount > 0 ? (
+              <ViewerAudioMixer
+                clip={clip}
+                videoRef={videoRef}
+                masterVolume={volume}
+                masterMuted={muted}
+                onActiveChange={setMixerActive}
+                notify={props.notify}
+              />
+            ) : null}
 
             <div className="viewer-hl-head">
               <span className="eyebrow">{t('viewer.highlightsHeading')}</span>

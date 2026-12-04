@@ -4,11 +4,24 @@ export interface EdTrack {
   id: string;
   type: 'video' | 'audio' | 'text';
   label: string;
+  muted?: boolean;
+  solo?: boolean;
+  volume?: number;
+  color?: string;
 }
 
 export interface EdTransition {
   fx: string;
   len: number;
+}
+
+export interface EdVideoFilters {
+  brightness?: number;
+  contrast?: number;
+  saturation?: number;
+  blur?: number;
+  vignette?: boolean;
+  zoom?: number;
 }
 
 export interface EdItem {
@@ -18,10 +31,17 @@ export interface EdItem {
   start: number;
   dur: number;
   clipId?: string;
+  audioAssetId?: string;
+  audioAssetName?: string;
   offset?: number;
   muted?: boolean;
   audioStream?: number;
   volume?: number;
+  gain?: number;
+  fadeIn?: number;
+  fadeOut?: number;
+  speed?: number;
+  filters?: EdVideoFilters;
   trans?: EdTransition;
   text?: string;
   font?: string;

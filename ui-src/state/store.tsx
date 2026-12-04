@@ -447,6 +447,32 @@ function reduceWs(state: State, msg: WsMessage): State {
         holdMs: 12000,
       });
 
+    case 'mic_muted':
+      return withEvent(
+        {...state, status: {...state.status, mic_muted: msg.mic_muted}},
+        {
+          kind: 'info',
+          title: msg.mic_muted ? t('audioTray.micMutedToast') : t('audioTray.micLiveToast'),
+          tone: msg.mic_muted ? 'neutral' : 'accent',
+          holdMs: 2500,
+        },
+      );
+
+    case 'autoclip_triggered':
+      return withEvent(state, {
+        kind: 'info',
+        title: t('autoclip.triggeredToast'),
+        detail: msg.event?.reason || undefined,
+        tone: 'accent',
+        holdMs: 4500,
+      });
+
+    case 'hud_state':
+      return {
+        ...state,
+        status: {...state.status, hud: {running: msg.running, error: msg.error}},
+      };
+
     // Export progress belongs to the editor, which subscribes separately.
     case 'export_progress':
     case 'export_done':
@@ -618,7 +644,10 @@ export function StoreProvider({children}: {children: ReactNode}) {
     }
     if (query) {
       list = list.filter(
-        c => c.name.toLowerCase().includes(query) || (c.game ?? '').toLowerCase().includes(query),
+        c =>
+          c.name.toLowerCase().includes(query) ||
+          (c.game ?? '').toLowerCase().includes(query) ||
+          (c.tags ?? []).some(tag => tag.toLowerCase().includes(query)),
       );
     }
     return list;

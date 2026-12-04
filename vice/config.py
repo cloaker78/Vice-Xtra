@@ -94,9 +94,17 @@ class RecordingConfig:
     # to another monitor restarts the recorder and its replay buffer.
     follow_mouse_display: bool = False
     # Capture just the focused game window instead of the whole display.
-    # Requires the gpu-screen-recorder backend; falls back to full-display
-    # capture if the focused window's size can't be detected.
+    # Requires the gpu-screen-recorder backend; on Wayland uses either
+    # automatic window-region / monitor pinning (kdotool/Hyprland/Sway) or
+    # xdg-desktop-portal window capture.
     window_capture: bool = False
+    # Wayland Game Capture mode: "portal" (xdg-desktop-portal true isolated
+    # window capture via KWin/PipeWire, hides Vice/Discord/panels) or "region"
+    # (auto kdotool/Hyprland/Sway KMS region + monitor pin, zero popups).
+    wayland_game_capture_mode: str = "portal"
+    # When window_capture is on, pause the replay buffer while no recognized
+    # game is running and auto-resume when a game focuses.
+    game_only_pause: bool = False
     # None = auto-detect from display. E.g. "1920x1080".
     resolution: Optional[str] = None
     # "auto" | "h264_nvenc" | "hevc_nvenc" | "av1_nvenc" | "h264_vaapi" | "hevc_vaapi" | "av1_vaapi" | "libx264" | "libx265" | "copy"
@@ -167,6 +175,28 @@ class RecordingConfig:
     # source id in audio_tracks: 1.0 = unchanged, up to 2.0. Missing means
     # 1.0. The microphone added on its own track uses microphone_volume.
     audio_track_volumes: dict[str, float] = field(default_factory=dict)
+    # ── Medal-style Audio Layering & PipeWire isolation ──────────────────
+    # When enabled, Vice records isolated layered tracks (Game Audio, Discord /
+    # Voice, Microphone, optional Music / Media, optional Clip SFX) with
+    # human-readable stream titles and independent per-layer levels.
+    audio_layering_enabled: bool = False
+    # "auto" (PipeWire virtual sinks when pactl is available, else native GSR)
+    # | "pipewire" | "gsr_native"
+    audio_layering_mode: str = "auto"
+    # Keep Vice's own clipping / highlight notification sounds out of the Game
+    # Audio track (plays directly to hardware sink or dedicated SFX layer).
+    exclude_clip_sounds: bool = True
+    # Ordered audio layer definitions (see vice.pipewire.default_audio_layers).
+    # Empty list means defaults are seeded when layering is enabled.
+    audio_layers: list[dict] = field(default_factory=list)
+    # Microphone audio processing applied on save (works in both single-track
+    # and multi-track layered clips).
+    mic_noise_gate: bool = False
+    mic_noise_gate_threshold_db: float = -40.0
+    mic_highpass: bool = False
+    mic_normalize: bool = False
+    mic_push_to_talk: bool = False
+    mic_muted: bool = False
 
 
 @dataclass
@@ -187,6 +217,12 @@ class HotkeyConfig:
     screenshot: Optional[str] = None
     # Optional: show or hide the keyboard overlay.
     key_overlay: Optional[str] = None
+    # Optional: toggle microphone mute globally with sound + HUD feedback.
+    mic_mute: Optional[str] = None
+    # Optional: hold-to-talk key for microphone Push-to-Talk.
+    mic_ptt: Optional[str] = None
+    # Optional: drop a quick bookmark / highlight during sessions or save a short clip.
+    bookmark: Optional[str] = None
     # Additional clip hotkeys with their own durations.
     clip_presets: list[HotkeyClipPreset] = field(default_factory=list)
     # Ignore Vice's hotkeys while one of these apps is focused, for games that
@@ -235,6 +271,8 @@ class SharingConfig:
     # Size cap of a Discord copy in MB: 20 is the free upload limit, 50 Nitro
     # Basic, 500 Nitro (#308).
     discord_max_mb: int = 20
+    # Optional Discord Webhook URL for one-click direct upload to a channel.
+    discord_webhook_url: Optional[str] = None
 
 
 @dataclass
@@ -342,6 +380,66 @@ class VoiceConfig:
 
 
 @dataclass
+class AutoClipConfig:
+    """Medal.tv-style automatic clipping on game events & hype audio spikes."""
+    enabled: bool = False
+    # Audio spike (hype/loud reaction) auto-clipping via microphone or game audio.
+    audio_spike_enabled: bool = False
+    audio_spike_threshold_db: float = -12.0
+    audio_spike_source: str = "mic"  # "mic" | "desktop"
+    # Valve Game State Integration (CS2 / Dota 2) local HTTP receiver (/api/gsi).
+    gsi_enabled: bool = True
+    gsi_token: str = "vice-gsi-token"
+    gsi_clip_kills: bool = False
+    gsi_min_multikill: int = 3
+    gsi_clip_headshot: bool = False
+    gsi_clip_ace: bool = True
+    gsi_clip_round_win: bool = False
+    # Game log pattern watcher (Minecraft, Source console.log, custom games).
+    log_watcher_enabled: bool = False
+    log_watch_paths: list[str] = field(default_factory=list)
+    log_patterns: list[str] = field(default_factory=list)
+    # Cooldown between auto-clips and saved clip duration.
+    cooldown: float = 15.0
+    clip_duration: int = 25
+
+
+@dataclass
+class StorageConfig:
+    """Automatic clip library disk quota & cleanup (Medal-style storage management)."""
+    auto_cleanup_enabled: bool = False
+    # Maximum library size in GB (0 = unlimited).
+    max_storage_gb: float = 50.0
+    # Maximum clip age in days (0 = unlimited).
+    max_clip_age_days: int = 0
+    # Never auto-delete starred/favorited clips.
+    protect_favorites: bool = True
+
+
+@dataclass
+class HudConfig:
+    """In-game recording status HUD overlay (GTK3 + gtk-layer-shell)."""
+    enabled: bool = False
+    position: str = "top-right"  # top-left | top-right | bottom-left | bottom-right
+    scale: float = 1.0
+    show_mic: bool = True
+    show_layers: bool = True
+    show_toasts: bool = True
+    opacity: float = 0.88
+
+
+@dataclass
+class WebcamConfig:
+    """Optional webcam / facecam Picture-in-Picture settings."""
+    enabled: bool = False
+    device: str = ""
+    position: str = "bottom-right"  # top-left | top-right | bottom-left | bottom-right
+    size_pct: int = 20
+    shape: str = "rounded"  # rect | rounded | circle
+    mirror: bool = True
+
+
+@dataclass
 class Config:
     recording: RecordingConfig = field(default_factory=RecordingConfig)
     hotkeys: HotkeyConfig = field(default_factory=HotkeyConfig)
@@ -353,6 +451,10 @@ class Config:
     ui: UIConfig = field(default_factory=UIConfig)
     overlay: OverlayConfig = field(default_factory=OverlayConfig)
     voice: VoiceConfig = field(default_factory=VoiceConfig)
+    autoclip: AutoClipConfig = field(default_factory=AutoClipConfig)
+    storage: StorageConfig = field(default_factory=StorageConfig)
+    hud: HudConfig = field(default_factory=HudConfig)
+    webcam: WebcamConfig = field(default_factory=WebcamConfig)
 
 
 def _merge(defaults: dict, overrides: dict) -> dict:
@@ -450,7 +552,7 @@ def validate_hotkeys(hotkeys: HotkeyConfig) -> None:
 
     # The screenshot key shares the dispatcher with the clip keys, so a
     # collision would silently give one of them to the other.
-    for extra in (hotkeys.screenshot, hotkeys.key_overlay):
+    for extra in (hotkeys.screenshot, hotkeys.key_overlay, hotkeys.mic_mute, hotkeys.bookmark):
         key = normalize_combo((extra or "").strip())
         if key:
             if key in seen:
@@ -544,6 +646,130 @@ def normalize_voice(cfg: Config) -> None:
         vc.min_confidence = 0.50
     vc.model_path = str(getattr(vc, "model_path", "") or "").strip()
     vc.enabled = bool(vc.enabled)
+
+
+def normalize_audio_layers(raw) -> list[dict]:
+    """Validate and sanitize audio_layers entries."""
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        lid = str(item.get("id") or "").strip().lower()
+        if not lid or lid in seen:
+            continue
+        seen.add(lid)
+        try:
+            vol = max(0.0, min(2.0, float(item.get("volume", 1.0))))
+        except (TypeError, ValueError):
+            vol = 1.0
+        apps_raw = item.get("apps") or []
+        apps = [str(a).strip() for a in apps_raw if str(a or "").strip()] if isinstance(apps_raw, list) else []
+        out.append({
+            "id": lid,
+            "name": str(item.get("name") or lid)[:32],
+            "enabled": bool(item.get("enabled", True)),
+            "volume": round(vol, 3),
+            "muted": bool(item.get("muted", False)),
+            "include_in_mix": bool(item.get("include_in_mix", True)),
+            "source": str(item.get("source") or "").strip(),
+            "apps": apps,
+            "color": str(item.get("color") or "#3b82f6")[:16],
+        })
+    return out
+
+
+def normalize_extended(cfg: Config) -> None:
+    """Normalize audio layering, auto-clip, storage, HUD and webcam configs."""
+    rc = cfg.recording
+    rc.audio_layering_enabled = bool(getattr(rc, "audio_layering_enabled", False))
+    mode = str(getattr(rc, "audio_layering_mode", "auto") or "auto").strip().lower()
+    rc.audio_layering_mode = mode if mode in {"auto", "pipewire", "gsr_native"} else "auto"
+    rc.exclude_clip_sounds = bool(getattr(rc, "exclude_clip_sounds", True))
+    rc.audio_layers = normalize_audio_layers(getattr(rc, "audio_layers", []))
+    rc.mic_noise_gate = bool(getattr(rc, "mic_noise_gate", False))
+    try:
+        rc.mic_noise_gate_threshold_db = max(
+            -80.0, min(-5.0, float(getattr(rc, "mic_noise_gate_threshold_db", -40.0)))
+        )
+    except (TypeError, ValueError):
+        rc.mic_noise_gate_threshold_db = -40.0
+    rc.mic_highpass = bool(getattr(rc, "mic_highpass", False))
+    rc.mic_normalize = bool(getattr(rc, "mic_normalize", False))
+    rc.mic_push_to_talk = bool(getattr(rc, "mic_push_to_talk", False))
+    rc.mic_muted = bool(getattr(rc, "mic_muted", False))
+    wgc = str(getattr(rc, "wayland_game_capture_mode", "portal") or "portal").strip().lower()
+    rc.wayland_game_capture_mode = wgc if wgc in {"region", "portal"} else "portal"
+    rc.game_only_pause = bool(getattr(rc, "game_only_pause", False))
+
+    ac = getattr(cfg, "autoclip", None)
+    if isinstance(ac, AutoClipConfig):
+        ac.enabled = bool(ac.enabled)
+        ac.audio_spike_enabled = bool(ac.audio_spike_enabled)
+        try:
+            ac.audio_spike_threshold_db = max(-45.0, min(-1.0, float(ac.audio_spike_threshold_db)))
+        except (TypeError, ValueError):
+            ac.audio_spike_threshold_db = -12.0
+        ac.audio_spike_source = ac.audio_spike_source if ac.audio_spike_source in {"mic", "desktop"} else "mic"
+        ac.gsi_enabled = bool(ac.gsi_enabled)
+        ac.gsi_token = str(ac.gsi_token or "vice-gsi-token").strip()[:80]
+        try:
+            ac.gsi_min_multikill = max(2, min(5, int(ac.gsi_min_multikill)))
+        except (TypeError, ValueError):
+            ac.gsi_min_multikill = 3
+        try:
+            ac.cooldown = max(3.0, min(300.0, float(ac.cooldown)))
+        except (TypeError, ValueError):
+            ac.cooldown = 15.0
+        try:
+            ac.clip_duration = max(CLIP_DURATION_MIN, min(CLIP_DURATION_MAX, int(ac.clip_duration)))
+        except (TypeError, ValueError):
+            ac.clip_duration = 25
+        ac.log_watch_paths = normalize_focus_blocklist(ac.log_watch_paths)
+        ac.log_patterns = normalize_focus_blocklist(ac.log_patterns)
+
+    st = getattr(cfg, "storage", None)
+    if isinstance(st, StorageConfig):
+        st.auto_cleanup_enabled = bool(st.auto_cleanup_enabled)
+        try:
+            st.max_storage_gb = max(0.0, min(10000.0, float(st.max_storage_gb)))
+        except (TypeError, ValueError):
+            st.max_storage_gb = 50.0
+        try:
+            st.max_clip_age_days = max(0, min(3650, int(st.max_clip_age_days)))
+        except (TypeError, ValueError):
+            st.max_clip_age_days = 0
+        st.protect_favorites = bool(st.protect_favorites)
+
+    hud = getattr(cfg, "hud", None)
+    if isinstance(hud, HudConfig):
+        hud.enabled = bool(hud.enabled)
+        if hud.position not in {"top-left", "top-right", "bottom-left", "bottom-right"}:
+            hud.position = "top-right"
+        try:
+            hud.scale = max(0.6, min(2.0, float(hud.scale)))
+        except (TypeError, ValueError):
+            hud.scale = 1.0
+        try:
+            hud.opacity = max(0.3, min(1.0, float(hud.opacity)))
+        except (TypeError, ValueError):
+            hud.opacity = 0.88
+
+    wc = getattr(cfg, "webcam", None)
+    if isinstance(wc, WebcamConfig):
+        wc.enabled = bool(wc.enabled)
+        wc.device = str(wc.device or "").strip()
+        if wc.position not in {"top-left", "top-right", "bottom-left", "bottom-right"}:
+            wc.position = "bottom-right"
+        try:
+            wc.size_pct = max(10, min(40, int(wc.size_pct)))
+        except (TypeError, ValueError):
+            wc.size_pct = 20
+        if wc.shape not in {"rect", "rounded", "circle"}:
+            wc.shape = "rounded"
+        wc.mirror = bool(wc.mirror)
 
 
 def clamp_recording_limits(cfg: Config) -> None:
@@ -682,6 +908,10 @@ def load() -> Config:
         ui=UIConfig(**_known_keys(UIConfig, merged.get("ui", {}))),
         overlay=OverlayConfig(**_known_keys(OverlayConfig, merged.get("overlay", {}))),
         voice=VoiceConfig(**_known_keys(VoiceConfig, merged.get("voice", {}))),
+        autoclip=AutoClipConfig(**_known_keys(AutoClipConfig, merged.get("autoclip", {}))),
+        storage=StorageConfig(**_known_keys(StorageConfig, merged.get("storage", {}))),
+        hud=HudConfig(**_known_keys(HudConfig, merged.get("hud", {}))),
+        webcam=WebcamConfig(**_known_keys(WebcamConfig, merged.get("webcam", {}))),
     )
     ensure_buffer_covers_clip_presets(cfg)
     clamp_recording_limits(cfg)
@@ -689,6 +919,7 @@ def load() -> Config:
     normalize_notifications(cfg)
     normalize_sharing(cfg)
     normalize_voice(cfg)
+    normalize_extended(cfg)
     return cfg
 
 

@@ -7,6 +7,7 @@ import {useStore} from '../state/store';
 import {createEditorEngine, type EditorEngine} from '../engine/editor';
 import {ED_FONTS, ED_SWATCHES, edFmt} from '../engine/editorConstants';
 import type {EdSnapshot, EdTab} from '../engine/editorTypes';
+import type {AudioLibraryAsset} from '../lib/types';
 import {Modal} from '../components/Modal';
 import {IconClose} from '../components/Icons';
 import {Select, TextField, Toggle} from '../components/settings/Fields';
@@ -65,8 +66,38 @@ export function Editor() {
   const [snap, setSnap] = useState<EdSnapshot>(() => engine.snapshot());
   const [resetOpen, setResetOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [audioAssets, setAudioAssets] = useState<AudioLibraryAsset[]>([]);
+  const [uploadingAudio, setUploadingAudio] = useState(false);
 
   useEffect(() => engine.subscribe(setSnap), [engine]);
+
+  useEffect(() => {
+    void api.audioLibrary().then(setAudioAssets).catch(() => {});
+  }, []);
+
+  const uploadAudio = async (file: File | null) => {
+    if (!file || uploadingAudio) return;
+    setUploadingAudio(true);
+    try {
+      const asset = await api.uploadAudioAsset(file);
+      setAudioAssets(prev => [asset, ...prev]);
+      engine.addAudioAsset(asset);
+      notify({kind: 'info', title: t('editor.audioImported'), detail: asset.name, tone: 'accent', holdMs: 3000});
+    } catch (err) {
+      notify({kind: 'error', title: t('editor.errAudioImport'), detail: (err as Error).message, tone: 'error', holdMs: 6000});
+    } finally {
+      setUploadingAudio(false);
+    }
+  };
+
+  const removeAudioAsset = async (aid: string) => {
+    try {
+      await api.deleteAudioAsset(aid);
+      setAudioAssets(prev => prev.filter(a => a.id !== aid));
+    } catch {
+      // ignore
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -173,6 +204,53 @@ export function Editor() {
           ) : null}
 
           <div className="ed-lib-scroll" ref={libraryRef} />
+          {snap.tab === 'library' ? (
+            <div style={{padding: '8px 10px', borderTop: '1px solid rgba(255,255,255,0.08)', display: 'flex', flexDirection: 'column', gap: 6}}>
+              <div style={{display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6}}>
+                <span className="eyebrow" style={{fontSize: '0.68rem'}}>{t('editor.audioLibrary')}</span>
+                <label className="btn btn-quiet btn-sm" style={{cursor: 'pointer'}}>
+                  {uploadingAudio ? '...' : t('editor.importAudio')}
+                  <input
+                    type="file"
+                    accept=".mp3,.wav,.ogg,.flac,.m4a,.opus,.aac,audio/*"
+                    style={{display: 'none'}}
+                    onChange={e => {
+                      const f = e.target.files?.[0] ?? null;
+                      e.target.value = '';
+                      void uploadAudio(f);
+                    }}
+                  />
+                </label>
+              </div>
+              {audioAssets.length > 0 ? (
+                <div style={{display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 110, overflowY: 'auto'}}>
+                  {audioAssets.map(a => (
+                    <div key={a.id} className="atray-app-chip">
+                      <span className="atray-app-name" title={a.name}>
+                        ♪ {a.name} ({Math.round(a.duration)}s)
+                      </span>
+                      <div style={{display: 'flex', gap: 4}}>
+                        <button
+                          type="button"
+                          className="btn btn-quiet btn-sm"
+                          style={{padding: '2px 6px', fontSize: '0.7rem'}}
+                          onClick={() => engine.addAudioAsset(a)}>
+                          +
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-quiet btn-sm"
+                          style={{padding: '2px 6px', fontSize: '0.7rem'}}
+                          onClick={() => void removeAudioAsset(a.id)}>
+                          ×
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
           <p className="ed-lib-hint">{t(EDITOR_LIB_HINT[snap.tab])}</p>
         </aside>
 
@@ -200,23 +278,75 @@ export function Editor() {
 
           {selected?.kind === 'audio' ? (
             <div className="ed-inspector ed-audio-inspector">
-              <span className="eyebrow">{t('editor.audioTrack')}</span>
-              <div className="ed-insp-field">
-              <span>{t('editor.audioSource')}</span>
-              <Select
-                label={t('editor.audioSource')}
-                value={String(selected.audioStream ?? 0)}
-                onChange={v => engine.inspectorChange('audioStream', Number(v))}
-                options={(clips.find(c => c.slug === selected.clipId)?.audio_tracks ?? []).map((track): [string, string] => [
-                  String(track.index), track.title || t('editor.recordedTrack', {number: track.index + 1}),
-                ])}
-              />
+              <div className="ed-insp-head">
+                <span className="eyebrow">{t('editor.audioTrack')}</span>
+                <button
+                  type="button"
+                  className="ed-iconbtn"
+                  onClick={() => engine.select(null)}
+                  aria-label={t('editor.closeInspector')}>
+                  <IconClose size={12} />
+                </button>
               </div>
+              {!selected.audioAssetId ? (
+                <div className="ed-insp-field">
+                  <span>{t('editor.audioSource')}</span>
+                  <Select
+                    label={t('editor.audioSource')}
+                    value={String(selected.audioStream ?? 0)}
+                    onChange={v => engine.inspectorChange('audioStream', Number(v))}
+                    options={(clips.find(c => c.slug === selected.clipId)?.audio_tracks ?? []).map((track): [string, string] => [
+                      String(track.index), track.title || t('editor.recordedTrack', {number: track.index + 1}),
+                    ])}
+                  />
+                </div>
+              ) : (
+                <p className="dim">♪ {selected.audioAssetName || selected.audioAssetId}</p>
+              )}
               <label className="ed-audio-volume">
-                <span>{t('editor.audioVolume')} {Math.round((selected.volume ?? 1) * 100)}%</span>
-                <input type="range" min="0" max="100" step="1"
-                  value={Math.round((selected.volume ?? 1) * 100)}
-                  onChange={e => engine.inspectorChange('volume', Number(e.target.value) / 100)} />
+                <span>
+                  {t('editor.audioVolume')}{' '}
+                  {Math.round((selected.volume ?? 1) * (selected.gain ?? 1) * 100)}%
+                </span>
+                <input
+                  type="range"
+                  min="0"
+                  max="200"
+                  step="2"
+                  value={Math.round((selected.volume ?? 1) * (selected.gain ?? 1) * 100)}
+                  onChange={e => {
+                    const pct = Number(e.target.value);
+                    if (pct <= 100) {
+                      engine.inspectorChange('volume', pct / 100);
+                      engine.inspectorChange('gain', 1);
+                    } else {
+                      engine.inspectorChange('volume', 1);
+                      engine.inspectorChange('gain', pct / 100);
+                    }
+                  }}
+                />
+              </label>
+              <label className="ed-audio-volume">
+                <span>{t('editor.fadeIn')} {(selected.fadeIn ?? 0).toFixed(1)}s</span>
+                <input
+                  type="range"
+                  min="0"
+                  max="5"
+                  step="0.1"
+                  value={selected.fadeIn ?? 0}
+                  onChange={e => engine.inspectorChange('fadeIn', Number(e.target.value))}
+                />
+              </label>
+              <label className="ed-audio-volume">
+                <span>{t('editor.fadeOut')} {(selected.fadeOut ?? 0).toFixed(1)}s</span>
+                <input
+                  type="range"
+                  min="0"
+                  max="5"
+                  step="0.1"
+                  value={selected.fadeOut ?? 0}
+                  onChange={e => engine.inspectorChange('fadeOut', Number(e.target.value))}
+                />
               </label>
               <label className="ed-audio-mute">
                 <span>{t('editor.audioMuted')}</span>
@@ -224,6 +354,110 @@ export function Editor() {
                   onChange={v => engine.inspectorChange('muted', v)} />
               </label>
               <p className="dim">{t('editor.detachedTracksHelp')}</p>
+            </div>
+          ) : null}
+
+          {selected?.kind === 'clip' ? (
+            <div className="ed-inspector">
+              <div className="ed-insp-head">
+                <span className="eyebrow">{t('editor.clipEffects')}</span>
+                <button
+                  type="button"
+                  className="ed-iconbtn"
+                  onClick={() => engine.select(null)}
+                  aria-label={t('editor.closeInspector')}>
+                  <IconClose size={12} />
+                </button>
+              </div>
+              <label className="ed-insp-field">
+                <span>{t('editor.speed')} <b className="mono">{(selected.speed ?? 1).toFixed(2)}x</b></span>
+                <input
+                  type="range"
+                  className="ed-insp-range"
+                  min={0.25}
+                  max={4}
+                  step={0.05}
+                  value={selected.speed ?? 1}
+                  onChange={e => engine.inspectorChange('speed', Number(e.target.value))}
+                />
+              </label>
+              <label className="ed-insp-field">
+                <span>{t('editor.brightness')} <b className="mono">{Math.round((selected.filters?.brightness ?? 0) * 100)}</b></span>
+                <input
+                  type="range"
+                  className="ed-insp-range"
+                  min={-0.5}
+                  max={0.5}
+                  step={0.02}
+                  value={selected.filters?.brightness ?? 0}
+                  onChange={e => engine.inspectorChange('filter:brightness', Number(e.target.value))}
+                />
+              </label>
+              <label className="ed-insp-field">
+                <span>{t('editor.contrast')} <b className="mono">{Math.round((selected.filters?.contrast ?? 1) * 100)}%</b></span>
+                <input
+                  type="range"
+                  className="ed-insp-range"
+                  min={0.5}
+                  max={2}
+                  step={0.05}
+                  value={selected.filters?.contrast ?? 1}
+                  onChange={e => engine.inspectorChange('filter:contrast', Number(e.target.value))}
+                />
+              </label>
+              <label className="ed-insp-field">
+                <span>{t('editor.saturation')} <b className="mono">{Math.round((selected.filters?.saturation ?? 1) * 100)}%</b></span>
+                <input
+                  type="range"
+                  className="ed-insp-range"
+                  min={0}
+                  max={2.5}
+                  step={0.05}
+                  value={selected.filters?.saturation ?? 1}
+                  onChange={e => engine.inspectorChange('filter:saturation', Number(e.target.value))}
+                />
+              </label>
+              <label className="ed-insp-field">
+                <span>{t('editor.zoom')} <b className="mono">{(selected.filters?.zoom ?? 1).toFixed(2)}x</b></span>
+                <input
+                  type="range"
+                  className="ed-insp-range"
+                  min={1}
+                  max={2.5}
+                  step={0.05}
+                  value={selected.filters?.zoom ?? 1}
+                  onChange={e => engine.inspectorChange('filter:zoom', Number(e.target.value))}
+                />
+              </label>
+              <label className="ed-insp-field">
+                <span>{t('editor.blur')} <b className="mono">{(selected.filters?.blur ?? 0).toFixed(1)}</b></span>
+                <input
+                  type="range"
+                  className="ed-insp-range"
+                  min={0}
+                  max={10}
+                  step={0.5}
+                  value={selected.filters?.blur ?? 0}
+                  onChange={e => engine.inspectorChange('filter:blur', Number(e.target.value))}
+                />
+              </label>
+              <label className="ed-audio-mute">
+                <span>{t('editor.vignette')}</span>
+                <Toggle
+                  label={t('editor.vignette')}
+                  checked={Boolean(selected.filters?.vignette)}
+                  onChange={v => engine.inspectorChange('filter:vignette', v)}
+                />
+              </label>
+              <button
+                type="button"
+                className="btn btn-quiet btn-sm"
+                onClick={() => {
+                  engine.inspectorChange('resetFilters', true);
+                  engine.inspectorChange('speed', 1);
+                }}>
+                {t('editor.resetEffects')}
+              </button>
             </div>
           ) : null}
 
@@ -451,6 +685,9 @@ function ExportModal({
   const [custom, setCustom] = useState('');
   const [addToLibrary, setAddToLibrary] = useState(true);
   const [discordOptimized, setDiscordOptimized] = useState(false);
+  const [aspectRatio, setAspectRatio] = useState('source');
+  const [aspectMode, setAspectMode] = useState('blur_bg');
+  const [outputFormat, setOutputFormat] = useState<'mp4' | 'gif'>('mp4');
   const {state} = useStore();
   const mb = Number(state.config?.sharing?.discord_max_mb) || 20;
   const [showKeys, setShowKeys] = useState(true);
@@ -504,10 +741,16 @@ function ExportModal({
 
   const dir =
     location === 'library' ? libraryDir : location === 'videos' ? '~/Videos' : custom.trim() || '';
+  const ext = outputFormat === 'gif' ? 'gif' : 'mp4';
   const summary = t('editor.exportSummary', {
     seconds: Math.round(duration),
-    format: discordOptimized ? t('editor.exportFormatDiscord', {mb}) : t('editor.exportFormatDefault'),
-    path: `${dir || t('editor.exportFolderUnpicked')}/${(name.trim() || 'Vice_Edit_N').replace(/\.mp4$/i, '')}.mp4`,
+    format:
+      outputFormat === 'gif'
+        ? 'GIF'
+        : discordOptimized
+          ? t('editor.exportFormatDiscord', {mb})
+          : t('editor.exportFormatDefault'),
+    path: `${dir || t('editor.exportFolderUnpicked')}/${(name.trim() || 'Vice_Edit_N').replace(/\.(mp4|gif)$/i, '')}.${ext}`,
   });
 
   const start = async () => {
@@ -521,7 +764,10 @@ function ExportModal({
       location,
       add_to_library: addToLibrary,
       accent,
-      discord_optimized: discordOptimized,
+      discord_optimized: discordOptimized && outputFormat === 'mp4',
+      aspect_ratio: aspectRatio,
+      aspect_mode: aspectMode,
+      format: outputFormat,
       keys: projectHasKeys && showKeys,
     };
     if (name.trim()) body.filename = name.trim();
@@ -641,13 +887,57 @@ function ExportModal({
             </label>
           ) : null}
           <label className="ed-export-field">
-            <span>{t('editor.discordOptimize', {mb})}</span>
-            <Toggle
-              label={t('editor.discordOptimize', {mb})}
-              checked={discordOptimized}
-              onChange={setDiscordOptimized}
+            <span>{t('editor.outputFormat')}</span>
+            <Select
+              label={t('editor.outputFormat')}
+              value={outputFormat}
+              onChange={v => setOutputFormat(v as 'mp4' | 'gif')}
+              options={[
+                ['mp4', t('editor.formatMp4')],
+                ['gif', 'GIF'],
+              ]}
             />
           </label>
+          <label className="ed-export-field">
+            <span>{t('editor.aspectRatio')}</span>
+            <Select
+              label={t('editor.aspectRatio')}
+              value={aspectRatio}
+              onChange={setAspectRatio}
+              options={[
+                ['source', t('editor.aspectSource')],
+                ['16:9', '16:9 (1920×1080)'],
+                ['9:16', '9:16 Vertical (TikTok / Shorts / Reels)'],
+                ['1:1', '1:1 Square (1080×1080)'],
+                ['4:5', '4:5 Portrait (1080×1350)'],
+              ]}
+            />
+          </label>
+          {aspectRatio !== 'source' ? (
+            <label className="ed-export-field">
+              <span>{t('editor.aspectMode')}</span>
+              <Select
+                label={t('editor.aspectMode')}
+                value={aspectMode}
+                onChange={setAspectMode}
+                options={[
+                  ['blur_bg', t('editor.aspectBlurBg')],
+                  ['crop', t('editor.aspectCrop')],
+                  ['fit', t('editor.aspectFit')],
+                ]}
+              />
+            </label>
+          ) : null}
+          {outputFormat === 'mp4' ? (
+            <label className="ed-export-field">
+              <span>{t('editor.discordOptimize', {mb})}</span>
+              <Toggle
+                label={t('editor.discordOptimize', {mb})}
+                checked={discordOptimized}
+                onChange={setDiscordOptimized}
+              />
+            </label>
+          ) : null}
           <p className="ed-export-summary mono">{summary}</p>
           {recording ? (
             <p className="ed-export-warn">

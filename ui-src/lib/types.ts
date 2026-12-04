@@ -22,6 +22,10 @@ export interface Clip {
   /** The H.264 preview used when this window cannot play the clip's codec. */
   preview?: 'none' | 'working' | 'ready';
   audio_tracks?: Array<{index: number; title: string; language: string; channels: number}>;
+  favorite?: boolean;
+  tags?: string[];
+  notes?: string;
+  audio_mix?: Record<string, {volume: number; muted: boolean}> | null;
   /** Set when ffprobe could not read the file. The clip is left on disk. */
   unreadable: boolean;
   unreadable_reason: string;
@@ -100,8 +104,13 @@ export interface Status {
     source?: 'native' | 'flatpak' | null;
   } | null;
   gsr?: {source: 'native' | 'flatpak' | null; flatpak: boolean} | null;
-  /** Set when Game Capture cannot pin a window here: GSR only does it on X11. */
+  /** Set when Game Capture cannot pin a window here. */
   window_capture_unavailable?: 'wayland' | null;
+  window_capture_wayland?: boolean;
+  wayland_game_capture_mode?: 'region' | 'portal' | string;
+  window_capture_active?: boolean;
+  capture_target?: CaptureTarget | null;
+  game_idle_paused?: boolean;
   codec_fallback: boolean;
   /** Where clips land. Absent when the drive could not be measured. */
   disk?: {free: number; total: number} | null;
@@ -110,6 +119,116 @@ export interface Status {
   /** Where Vice runs; nothing switches on it yet beyond the Flatpak setup. */
   platform?: PlatformInfo | null;
   voice?: VoiceState | null;
+  audio_layering_enabled?: boolean;
+  audio_router_active?: boolean;
+  mic_muted?: boolean;
+  hud?: {running: boolean; error: string | null} | null;
+  autoclip?: AutoClipStatus | null;
+}
+
+export interface OpenWindowInfo {
+  window_id: string;
+  title: string;
+  class: string;
+  process: string;
+  pid: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  minimized: boolean;
+  fullscreen: boolean;
+  active: boolean;
+  monitor: string | null;
+  is_game?: boolean;
+  game_name?: string | null;
+  pinned?: boolean;
+}
+
+export interface CaptureTarget {
+  mode: 'window' | 'portal' | 'monitor' | 'auto';
+  window_id?: string;
+  title?: string;
+  class?: string;
+  display?: string;
+  monitor?: string | null;
+  region?: [number, number, number, number] | null;
+}
+
+export interface OpenWindowsResponse {
+  windows: OpenWindowInfo[];
+  capture_target: CaptureTarget | null;
+  is_wayland: boolean;
+  portal_supported: boolean;
+  window_list_supported: boolean;
+}
+
+export interface AudioLayer {
+  id: string;
+  name: string;
+  enabled: boolean;
+  volume: number;
+  muted?: boolean;
+  include_in_mix: boolean;
+  color: string;
+  apps?: string[];
+}
+
+export interface PipeWireApp {
+  index: number;
+  name: string;
+  binary: string;
+  media_name?: string;
+  sink?: string;
+  category: string;
+  corked?: boolean;
+}
+
+export interface AudioTrayState {
+  enabled: boolean;
+  mode: 'auto' | 'pipewire' | 'gsr_native' | string;
+  exclude_clip_sounds: boolean;
+  mix_first: boolean;
+  mic_muted: boolean;
+  mic_noise_gate: boolean;
+  mic_noise_gate_threshold_db: number;
+  mic_highpass: boolean;
+  mic_normalize: boolean;
+  mic_push_to_talk: boolean;
+  mic_mono: boolean;
+  layers: AudioLayer[];
+  presets: Record<string, {name: string; description: string}>;
+  pipewire: {
+    available: boolean;
+    default_sink: string | null;
+    default_mic: string | null;
+    sinks: Array<{name: string; description: string; is_default: boolean}>;
+    mics: Array<{name: string; description: string; is_default: boolean; muted: boolean}>;
+    apps: PipeWireApp[];
+  };
+  active_virtual_sinks: Record<string, string>;
+  router_active: boolean;
+}
+
+export interface AudioLibraryAsset {
+  id: string;
+  name: string;
+  filename: string;
+  duration: number;
+  size: number;
+  added_at: string;
+}
+
+export interface WebcamDevice {
+  id: string;
+  label: string;
+  name: string;
+}
+
+export interface AutoClipStatus {
+  enabled: boolean;
+  gsi_endpoint?: string;
+  recent_events?: Array<{source: string; reason: string; game?: string; time: number}>;
 }
 
 export interface VoiceState {
@@ -178,6 +297,10 @@ export interface Config {
     cooldown?: number;
     min_confidence?: number;
   };
+  autoclip?: Record<string, unknown>;
+  storage?: Record<string, unknown>;
+  hud?: Record<string, unknown>;
+  webcam?: Record<string, unknown>;
 }
 
 /** Every message the daemon broadcasts. */
@@ -207,9 +330,12 @@ export type WsMessage =
   | ({type: 'key_overlay'} & KeyOverlayState)
   | ({type: 'gsr_install'} & GsrInstall)
   | {type: 'matugen'; colors: Record<string, string> | null}
-  | {type: 'config_changed'};
+  | {type: 'config_changed'}
+  | {type: 'mic_muted'; mic_muted: boolean}
+  | {type: 'autoclip_triggered'; event?: {reason?: string; source?: string; game?: string}}
+  | {type: 'hud_state'; running: boolean; error: string | null};
 
-export type ViewName = 'home' | 'clips' | 'images' | 'editor' | 'settings' | 'about';
+export type ViewName = 'home' | 'clips' | 'images' | 'audio' | 'editor' | 'settings' | 'about';
 
 /** The filename without its extension, which is what every screen shows. */
 export function clipTitle(clip: Clip): string {

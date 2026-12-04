@@ -1,4 +1,4 @@
-import {useState} from 'react';
+import {useMemo, useState} from 'react';
 
 import {useStore} from '../state/store';
 import {useClipActions} from '../state/clipActions';
@@ -29,6 +29,49 @@ export function Clips() {
   const [editingPlaylist, setEditingPlaylist] = useState<'new' | 'edit' | null>(null);
   const [confirmPlaylistDelete, setConfirmPlaylistDelete] = useState(false);
   const [playlistMenu, setPlaylistMenu] = useState<{x: number; y: number} | null>(null);
+  const [filterMode, setFilterMode] = useState<'all' | 'favorites' | 'multitrack' | 'sessions'>('all');
+  const [sortMode, setSortMode] = useState<'newest' | 'oldest' | 'longest' | 'largest' | 'views'>('newest');
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedSlugs, setSelectedSlugs] = useState<string[]>([]);
+  const [batchBusy, setBatchBusy] = useState(false);
+
+  const displayedClips = useMemo(() => {
+    let list = visibleClips;
+    if (filterMode === 'favorites') list = list.filter(c => Boolean(c.favorite));
+    else if (filterMode === 'multitrack') list = list.filter(c => (c.audio_tracks?.length ?? 0) > 1);
+    else if (filterMode === 'sessions') list = list.filter(c => c.slug.startsWith('Vice_Session_'));
+    const sorted = [...list];
+    if (sortMode === 'oldest') sorted.sort((a, b) => a.created_at.localeCompare(b.created_at));
+    else if (sortMode === 'longest') sorted.sort((a, b) => (b.duration ?? 0) - (a.duration ?? 0));
+    else if (sortMode === 'largest') sorted.sort((a, b) => (b.size ?? 0) - (a.size ?? 0));
+    else if (sortMode === 'views') sorted.sort((a, b) => (b.views ?? 0) - (a.views ?? 0));
+    return sorted;
+  }, [visibleClips, filterMode, sortMode]);
+
+  const toggleSlug = (slug: string) => {
+    setSelectedSlugs(prev => (prev.includes(slug) ? prev.filter(s => s !== slug) : [...prev, slug]));
+  };
+
+  const runBatch = async (action: 'delete' | 'favorite' | 'unfavorite' | 'add_playlist', playlistId?: string) => {
+    if (!selectedSlugs.length || batchBusy) return;
+    setBatchBusy(true);
+    try {
+      const res = await api.batchClips({action, slugs: selectedSlugs, playlist_id: playlistId});
+      if (!res.ok) throw new Error(res.error || t('clips.batchErr'));
+      notify({
+        kind: 'info',
+        title: t('clips.batchDone', {count: res.count}),
+        tone: 'accent',
+        holdMs: 3000,
+      });
+      setSelectedSlugs([]);
+      if (action === 'delete') setSelectMode(false);
+    } catch (err) {
+      notify({kind: 'error', title: t('clips.batchErr'), detail: (err as Error).message, tone: 'error', holdMs: 6000});
+    } finally {
+      setBatchBusy(false);
+    }
+  };
 
   const fail = (title: string) => (err: Error) =>
     notify({kind: 'error', title, detail: err.message, tone: 'error', holdMs: 7000});
@@ -55,7 +98,7 @@ export function Clips() {
   };
 
   const title = playlist ? playlist.name : t('clips.allClips');
-  const count = visibleClips.length;
+  const count = displayedClips.length;
   const query = searchQuery.trim();
   const subtitle = query
     ? t('clips.countMatches', {count, query})
@@ -110,6 +153,78 @@ export function Clips() {
         </div>
       ) : null}
 
+      {visibleClips.length > 0 ? (
+        <div className="clips-toolbar">
+          <div className="clips-filter-pills">
+            {(['all', 'favorites', 'multitrack', 'sessions'] as const).map(mode => (
+              <button
+                key={mode}
+                type="button"
+                className="clips-pill"
+                data-active={filterMode === mode ? 'true' : 'false'}
+                onClick={() => setFilterMode(mode)}>
+                {t(`clips.filter_${mode}`)}
+              </button>
+            ))}
+          </div>
+          <div className="clips-sort-row">
+            <select
+              aria-label={t('clips.sortLabel')}
+              value={sortMode}
+              onChange={e => setSortMode(e.target.value as typeof sortMode)}>
+              <option value="newest">{t('clips.sortNewest')}</option>
+              <option value="oldest">{t('clips.sortOldest')}</option>
+              <option value="longest">{t('clips.sortLongest')}</option>
+              <option value="largest">{t('clips.sortLargest')}</option>
+              <option value="views">{t('clips.sortViews')}</option>
+            </select>
+            <button
+              type="button"
+              className={selectMode ? 'btn btn-sm' : 'btn btn-quiet btn-sm'}
+              onClick={() => {
+                setSelectMode(v => !v);
+                setSelectedSlugs([]);
+              }}>
+              {selectMode ? t('clips.doneSelecting') : t('clips.selectMultiple')}
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {selectMode ? (
+        <div className="clips-batch-bar">
+          <span>{t('clips.selectedCount', {count: selectedSlugs.length})}</span>
+          <div className="clips-sort-row">
+            <button
+              type="button"
+              className="btn btn-quiet btn-sm"
+              onClick={() =>
+                setSelectedSlugs(
+                  selectedSlugs.length === displayedClips.length
+                    ? []
+                    : displayedClips.map(c => c.slug),
+                )
+              }>
+              {selectedSlugs.length === displayedClips.length ? t('clips.selectNone') : t('clips.selectAll')}
+            </button>
+            <button
+              type="button"
+              className="btn btn-quiet btn-sm"
+              disabled={!selectedSlugs.length || batchBusy}
+              onClick={() => void runBatch('favorite')}>
+              ★ {t('clips.favorite')}
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger-solid btn-sm"
+              disabled={!selectedSlugs.length || batchBusy}
+              onClick={() => void runBatch('delete')}>
+              {t('common.delete')}
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {empty ? (
         <p className="home-empty">
           {query
@@ -125,11 +240,14 @@ export function Clips() {
 
       {count > 0 ? (
         <div className="clip-grid">
-          {visibleClips.map(clip => (
+          {displayedClips.map(clip => (
             <ClipCard
               key={clip.slug}
               clip={clip}
-              draggable
+              draggable={!selectMode}
+              selectable={selectMode}
+              selected={selectedSlugs.includes(clip.slug)}
+              onToggleSelect={toggleSlug}
               isNew={recentNew.includes(clip.slug)}
               actions={actions}
             />

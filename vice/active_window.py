@@ -33,7 +33,7 @@ ActiveWindow = dict  # {"process": str, "class": str, "pid": int, "window_id": s
 
 
 # Compositor tools that only exist on the host, never inside the Flatpak.
-_HOST_TOOLS = frozenset({"hyprctl", "swaymsg", "niri", "kdotool"})
+_HOST_TOOLS = frozenset({"hyprctl", "swaymsg", "niri", "kdotool", "kscreen-doctor"})
 
 
 def _read_proc_comm(pid: int) -> str:
@@ -107,7 +107,11 @@ def _get_active_window_hyprland() -> Optional[ActiveWindow]:
     proc = _read_proc_comm(pid) if pid else ""
     if not (cls or proc):
         return None
-    return {"process": proc, "class": cls, "pid": pid}
+    res: ActiveWindow = {"process": proc, "class": cls, "pid": pid}
+    addr = str(data.get("address") or "").strip()
+    if addr:
+        res["window_id"] = addr
+    return res
 
 
 # ─── Sway ───────────────────────────────────────────────────────────────────
@@ -143,7 +147,11 @@ def _get_active_window_sway() -> Optional[ActiveWindow]:
     proc = _read_proc_comm(pid) if pid else ""
     if not (cls or proc):
         return None
-    return {"process": proc, "class": cls, "pid": pid}
+    res: ActiveWindow = {"process": proc, "class": cls, "pid": pid}
+    wid = leaf.get("id")
+    if wid is not None:
+        res["window_id"] = str(wid)
+    return res
 
 # ─── Niri ───────────────────────────────────────────────────────────────────
 # `niri msg --json focused-window` prints the window object, or `null` when
@@ -173,7 +181,11 @@ def _get_active_window_niri() -> Optional[ActiveWindow]:
     proc = _read_proc_comm(pid) if pid else ""
     if not (cls or proc):
         return None
-    return {"process": proc, "class": cls, "pid": pid}
+    res: ActiveWindow = {"process": proc, "class": cls, "pid": pid}
+    wid = win.get("id")
+    if wid is not None:
+        res["window_id"] = str(wid)
+    return res
 
 
 def _active_window_geometry_niri() -> Optional[tuple[int, int]]:
@@ -187,20 +199,136 @@ def _active_window_geometry_niri() -> Optional[tuple[int, int]]:
 
 # ─── KDE Plasma / KWin ─────────────────────────────────────────────────────
 def _get_active_window_kde() -> Optional[ActiveWindow]:
-    pid_text = _run(["kdotool", "getactivewindow", "getwindowpid"]).strip()
+    wid = _run(["kdotool", "getactivewindow"]).strip()
+    if wid:
+        pid_text = _run(["kdotool", "getwindowpid", wid]).strip()
+        cls = _run(["kdotool", "getwindowclassname", wid]).strip()
+    else:
+        pid_text = _run(["kdotool", "getactivewindow", "getwindowpid"]).strip()
+        cls = _run(["kdotool", "getactivewindow", "getwindowclassname"]).strip()
     try:
         pid = int(pid_text) if pid_text else 0
     except ValueError:
         pid = 0
-
-    cls = _run(["kdotool", "getactivewindow", "getwindowclassname"]).strip()
 
     proc = _read_proc_comm(pid) if pid else ""
     if not (cls or proc):
         if os.environ.get("DISPLAY"):
             return _get_active_window_x11()
         return None
-    return {"process": proc, "class": cls, "pid": pid}
+    res: ActiveWindow = {"process": proc, "class": cls, "pid": pid}
+    if wid:
+        res["window_id"] = wid
+    return res
+
+
+def parse_kdotool_geometry(raw: str) -> Optional[tuple[int, int, int, int]]:
+    """Parse ``kdotool getwindowgeometry`` stdout into ``(x, y, width, height)``.
+
+    kdotool v0.3 emits:
+        Window {uuid}
+          Position: 100,200
+          Geometry: 1920x1080
+    """
+    if not raw:
+        return None
+    pos_m = re.search(r"Position:\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)", raw)
+    geo_m = re.search(r"Geometry:\s*(\d+(?:\.\d+)?)\s*x\s*(\d+(?:\.\d+)?)", raw)
+    if not geo_m:
+        return None
+    x = round(float(pos_m.group(1))) if pos_m else 0
+    y = round(float(pos_m.group(2))) if pos_m else 0
+    w = round(float(geo_m.group(1)))
+    h = round(float(geo_m.group(2)))
+    return (x, y, w, h) if w > 0 and h > 0 else None
+
+
+def _window_rect_by_id_kde(wid: str) -> Optional[tuple[int, int, int, int]]:
+    if not wid:
+        return None
+    rect = parse_kdotool_geometry(_run(["kdotool", "getwindowgeometry", wid]))
+    if rect is not None:
+        return rect
+    # Proton / XWayland games can fall back to xdotool window ids on KDE (#152).
+    if os.environ.get("DISPLAY"):
+        hex_part = wid[2:] if wid.lower().startswith("0x") else wid
+        if hex_part and all(c in "0123456789abcdefABCDEF" for c in hex_part):
+            return _window_rect_by_id_x11(wid)
+    return None
+
+
+def _active_window_geometry_kde() -> Optional[tuple[int, int]]:
+    rect = parse_kdotool_geometry(_run(["kdotool", "getactivewindow", "getwindowgeometry"]))
+    return (rect[2], rect[3]) if rect else None
+
+
+def _window_rect_by_id_hyprland(wid: str) -> Optional[tuple[int, int, int, int]]:
+    out = _run(["hyprctl", "clients", "-j"])
+    if not out:
+        return None
+    try:
+        clients = json.loads(out)
+    except json.JSONDecodeError:
+        return None
+    for c in clients if isinstance(clients, list) else []:
+        if str(c.get("address") or "") == wid:
+            at = c.get("at") or [0, 0]
+            size = c.get("size") or [0, 0]
+            try:
+                x, y = int(at[0]), int(at[1])
+                w, h = int(size[0]), int(size[1])
+                if w > 0 and h > 0:
+                    return (x, y, w, h)
+            except (TypeError, ValueError, IndexError):
+                return None
+    return None
+
+
+def _walk_sway_tree_by_id(node: dict, wid: str) -> Optional[dict]:
+    if str(node.get("id") or "") == wid:
+        return node
+    for child in (node.get("nodes") or []) + (node.get("floating_nodes") or []):
+        hit = _walk_sway_tree_by_id(child, wid)
+        if hit:
+            return hit
+    return None
+
+
+def _window_rect_by_id_sway(wid: str) -> Optional[tuple[int, int, int, int]]:
+    out = _run(["swaymsg", "-t", "get_tree"])
+    if not out:
+        return None
+    try:
+        tree = json.loads(out)
+    except json.JSONDecodeError:
+        return None
+    node = _walk_sway_tree_by_id(tree, wid)
+    if not node:
+        return None
+    rect = node.get("rect") or {}
+    try:
+        x, y = int(rect.get("x") or 0), int(rect.get("y") or 0)
+        w, h = int(rect.get("width") or 0), int(rect.get("height") or 0)
+        if w > 0 and h > 0:
+            return (x, y, w, h)
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _window_rect_by_id_x11(wid: str) -> Optional[tuple[int, int, int, int]]:
+    out = _run(["xdotool", "getwindowgeometry", "--shell", wid])
+    x = y = width = height = 0
+    for line in out.splitlines():
+        if line.startswith("X="):
+            x = int(line.split("=", 1)[1] or 0)
+        elif line.startswith("Y="):
+            y = int(line.split("=", 1)[1] or 0)
+        elif line.startswith("WIDTH="):
+            width = int(line.split("=", 1)[1] or 0)
+        elif line.startswith("HEIGHT="):
+            height = int(line.split("=", 1)[1] or 0)
+    return (x, y, width, height) if width > 0 and height > 0 else None
 
 
 # ─── X11 ────────────────────────────────────────────────────────────────────
@@ -457,6 +585,91 @@ def _parse_xrandr_monitor_rects(raw: str) -> list[dict]:
     return rects
 
 
+def parse_kscreen_monitors(raw: str) -> list[dict]:
+    """Parse ``kscreen-doctor -j`` output (KDE Plasma 6 Wayland/X11) into
+    logical monitor rects + metadata (name, x, y, w, h, width, height, scale, primary)."""
+    if not raw or not raw.strip():
+        return []
+    # kscreen-doctor sometimes emits ANSI escape codes even with -j.
+    cleaned = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw)
+    start = cleaned.find("{")
+    if start < 0:
+        return []
+    try:
+        data = json.loads(cleaned[start:])
+    except json.JSONDecodeError:
+        return []
+    outputs = data.get("outputs") if isinstance(data, dict) else None
+    if not isinstance(outputs, list):
+        return []
+    rects: list[dict] = []
+    for out in outputs:
+        if not isinstance(out, dict) or not out.get("enabled"):
+            continue
+        name = str(out.get("name") or "").strip()
+        if not name:
+            continue
+        pos = out.get("pos") or {}
+        size = out.get("size") or {}
+        try:
+            scale = float(out.get("scale") or 1.0) or 1.0
+        except (TypeError, ValueError):
+            scale = 1.0
+        try:
+            px = int(pos.get("x") or 0)
+            py = int(pos.get("y") or 0)
+            pw = int(size.get("width") or 0)
+            ph = int(size.get("height") or 0)
+        except (TypeError, ValueError):
+            continue
+        if pw <= 0 or ph <= 0:
+            continue
+        rects.append({
+            "name": name,
+            "x": px,
+            "y": py,
+            "w": round(pw / scale),
+            "h": round(ph / scale),
+            "width": pw,
+            "height": ph,
+            "scale": scale,
+            "primary": int(out.get("priority") or 0) == 1 or bool(out.get("primary")),
+        })
+    return rects
+
+
+def _kscreen_monitor_rects() -> list[dict]:
+    return parse_kscreen_monitors(_run(["kscreen-doctor", "-j"], timeout=2.0))
+
+
+def _parse_kdotool_mouselocation(raw: str) -> Optional[tuple[int, int]]:
+    if not raw:
+        return None
+    # Supports both "x:123 y:456" and "X=123\nY=456" formats.
+    m = re.search(r"\bx:(-?\d+)\s+y:(-?\d+)", raw, re.IGNORECASE)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    return _parse_xdotool_mouselocation(raw)
+
+
+def _pointer_display_kde() -> Optional[str]:
+    """Resolve pointer monitor on KDE Plasma 6 Wayland via kscreen-doctor + kdotool."""
+    rects = _kscreen_monitor_rects()
+    if not rects:
+        return None
+    if host_which("kdotool"):
+        loc = _run(["kdotool", "getmouselocation"])
+        pt = _parse_kdotool_mouselocation(loc)
+        if pt is not None:
+            hit = _monitor_at(pt, rects)
+            if hit:
+                return hit
+    for r in rects:
+        if r.get("primary"):
+            return r["name"]
+    return rects[0]["name"]
+
+
 def _pointer_display_x11() -> Optional[str]:
     location = _run(["xdotool", "getmouselocation", "--shell"])
     point = _parse_xdotool_mouselocation(location) if location else None
@@ -474,6 +687,8 @@ def pointer_display() -> Optional[str]:
         resolver = _pointer_display_hyprland
     elif adapter is _get_active_window_sway:
         resolver = _pointer_display_sway
+    elif adapter is _get_active_window_kde:
+        resolver = _pointer_display_kde
     elif adapter is _get_active_window_x11 and not os.environ.get("WAYLAND_DISPLAY"):
         # Under XWayland the X pointer only tracks the real one while it is
         # over an X surface, so this is X11 sessions only.
@@ -493,6 +708,8 @@ def pointer_display_supported() -> bool:
     adapter = _current_adapter()
     if adapter in (_get_active_window_hyprland, _get_active_window_sway):
         return True
+    if adapter is _get_active_window_kde:
+        return bool(host_which("kscreen-doctor") and host_which("kdotool"))
     return adapter is _get_active_window_x11 and not os.environ.get("WAYLAND_DISPLAY")
 
 
@@ -500,7 +717,7 @@ def detection_tools_status() -> dict:
     """Which window-detection tools are installed, for doctor and logs."""
     import shutil
     return {tool: (host_which(tool) if tool in _HOST_TOOLS else bool(shutil.which(tool)))
-            for tool in ("xdotool", "xprop", "wmctrl", "kdotool")}
+            for tool in ("xdotool", "xprop", "wmctrl", "kdotool", "kscreen-doctor")}
 
 
 # ─── compositor detection (one-shot at import time) ─────────────────────────
@@ -553,8 +770,421 @@ _GEOMETRY_ADAPTERS: dict = {
     _get_active_window_hyprland: _active_window_geometry_hyprland,
     _get_active_window_sway: _active_window_geometry_sway,
     _get_active_window_niri: _active_window_geometry_niri,
+    _get_active_window_kde: _active_window_geometry_kde,
     _get_active_window_x11: _active_window_geometry_x11,
 }
+
+
+def get_window_rect(window_id: str) -> Optional[tuple[int, int, int, int]]:
+    """Return ``(x, y, width, height)`` for *window_id* on KDE Plasma 6 Wayland,
+    Hyprland, Sway, or X11. Used by Wayland Game Capture to pin GSR's
+    ``-w region`` or fullscreen monitor target."""
+    if not window_id:
+        return None
+    adapter = _current_adapter()
+    try:
+        if adapter is _get_active_window_kde:
+            return _window_rect_by_id_kde(window_id)
+        if adapter is _get_active_window_hyprland:
+            return _window_rect_by_id_hyprland(window_id)
+        if adapter is _get_active_window_sway:
+            return _window_rect_by_id_sway(window_id)
+        if adapter is _get_active_window_x11:
+            return _window_rect_by_id_x11(window_id)
+    except Exception as exc:
+        log.debug("get_window_rect(%s) raised: %s", window_id, exc)
+    return None
+
+
+def supports_wayland_window_rect() -> bool:
+    """Whether the current Wayland compositor exposes window coordinates/sizes
+    for automatic ``-w region`` / fullscreen monitor Game Capture."""
+    adapter = _current_adapter()
+    if adapter is _get_active_window_kde:
+        return bool(host_which("kdotool"))
+    return adapter in (_get_active_window_hyprland, _get_active_window_sway)
+
+
+def _active_monitor_rects() -> list[dict]:
+    adapter = _current_adapter()
+    if adapter is _get_active_window_kde:
+        return _kscreen_monitor_rects()
+    if adapter is _get_active_window_hyprland:
+        raw = _run(["hyprctl", "monitors", "-j"])
+        if not raw:
+            return []
+        try:
+            monitors = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        out: list[dict] = []
+        for m in monitors if isinstance(monitors, list) else []:
+            name = str(m.get("name") or "")
+            if not name:
+                continue
+            try:
+                scale = float(m.get("scale") or 1.0) or 1.0
+                pw = int(m.get("width") or 0)
+                ph = int(m.get("height") or 0)
+            except (TypeError, ValueError):
+                continue
+            if pw <= 0 or ph <= 0:
+                continue
+            out.append({
+                "name": name,
+                "x": int(m.get("x") or 0),
+                "y": int(m.get("y") or 0),
+                "w": round(pw / scale),
+                "h": round(ph / scale),
+                "width": pw,
+                "height": ph,
+                "scale": scale,
+            })
+        return out
+    if adapter is _get_active_window_sway:
+        raw = _run(["swaymsg", "-t", "get_outputs", "-r"])
+        if not raw:
+            return []
+        try:
+            outputs = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        out = []
+        for o in outputs if isinstance(outputs, list) else []:
+            if not o.get("active") or not o.get("name"):
+                continue
+            r = o.get("rect") or {}
+            mode = o.get("current_mode") or {}
+            try:
+                scale = float(o.get("scale") or 1.0) or 1.0
+                w = int(r.get("width") or 0)
+                h = int(r.get("height") or 0)
+                pw = int(mode.get("width") or round(w * scale))
+                ph = int(mode.get("height") or round(h * scale))
+            except (TypeError, ValueError):
+                continue
+            if w <= 0 or h <= 0:
+                continue
+            out.append({
+                "name": str(o["name"]),
+                "x": int(r.get("x") or 0),
+                "y": int(r.get("y") or 0),
+                "w": w,
+                "h": h,
+                "width": pw,
+                "height": ph,
+                "scale": scale,
+            })
+        return out
+    return []
+
+
+def resolve_wayland_capture_target(
+    rect: tuple[int, int, int, int],
+    monitors: Optional[list[dict]] = None,
+) -> tuple[Optional[str], tuple[int, int, int, int]]:
+    """Map a Wayland window rect ``(x, y, w, h)`` to either a fullscreen monitor
+    name (preferred for KMS speed/HDR/VRR) or a physical-pixel ``-region`` tuple.
+
+    Returns ``(monitor_name_or_None, (px, py, pw, ph))``.
+    """
+    x, y, w, h = rect
+    mons = _active_monitor_rects() if monitors is None else monitors
+    cx, cy = x + w // 2, y + h // 2
+    hit: Optional[dict] = None
+    for m in mons:
+        if m["x"] <= cx < m["x"] + m["w"] and m["y"] <= cy < m["y"] + m["h"]:
+            hit = m
+            break
+
+    if hit is not None:
+        mx, my, mw, mh = int(hit["x"]), int(hit["y"]), int(hit["w"]), int(hit["h"])
+        pw = int(hit.get("width") or mw)
+        ph = int(hit.get("height") or mh)
+        scale = float(hit.get("scale") or 1.0) or 1.0
+        # Fullscreen / borderless fullscreen check (within 12px tolerance on all edges)
+        if (
+            abs(x - mx) <= 12
+            and abs(y - my) <= 12
+            and abs(w - mw) <= 16
+            and abs(h - mh) <= 16
+        ):
+            return str(hit["name"]), (0, 0, pw, ph)
+        # Windowed game: translate to physical coordinates for GSR -region
+        rel_x = max(0, round((x - mx) * scale))
+        rel_y = max(0, round((y - my) * scale))
+        # Multi-monitor desktop offsets in GSR -region use compositor physical space
+        phys_x = max(0, round(mx * scale) + rel_x)
+        phys_y = max(0, round(my * scale) + rel_y)
+        phys_w = max(2, (round(w * scale) // 2) * 2)
+        phys_h = max(2, (round(h * scale) // 2) * 2)
+        return None, (phys_x, phys_y, phys_w, phys_h)
+
+    even_w = max(2, (int(w) // 2) * 2)
+    even_h = max(2, (int(h) // 2) * 2)
+    return None, (max(0, int(x)), max(0, int(y)), even_w, even_h)
+
+
+# ─── Open-window listing (for "Choose Window to Record" picker) ─────────────
+
+_KDE_LIST_WINDOWS_JS = (
+    "let out = [];"
+    "let act = workspace.activeWindow ? String(workspace.activeWindow.internalId || '') : '';"
+    "for (let w of workspace.windowList()) {"
+    "  if (!w || w.desktopWindow || w.dock || w.splash || w.popupWindow || w.specialWindow || w.deleted) continue;"
+    "  if (!w.width || !w.height || w.width < 60 || w.height < 60) continue;"
+    "  let wid = String(w.internalId || '');"
+    "  out.push({"
+    "    window_id: wid,"
+    "    title: String(w.caption || ''),"
+    "    class: String(w.resourceClass || ''),"
+    "    pid: Number(w.pid || 0),"
+    "    x: Math.round(Number(w.x || 0)),"
+    "    y: Math.round(Number(w.y || 0)),"
+    "    w: Math.round(Number(w.width || 0)),"
+    "    h: Math.round(Number(w.height || 0)),"
+    "    minimized: Boolean(w.minimized),"
+    "    fullscreen: Boolean(w.fullScreen),"
+    "    active: Boolean(act && wid === act)"
+    "  });"
+    "}"
+    "output_result(JSON.stringify(out));"
+)
+
+
+def parse_kdotool_window_list(raw: str) -> list[dict]:
+    """Parse JSON array emitted by ``_KDE_LIST_WINDOWS_JS`` via kdotool."""
+    if not raw:
+        return []
+    start = raw.find("[")
+    end = raw.rfind("]")
+    if start == -1 or end <= start:
+        return []
+    try:
+        items = json.loads(raw[start : end + 1])
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(items, list):
+        return []
+    out: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        wid = str(item.get("window_id") or "").strip()
+        if not wid:
+            continue
+        try:
+            pid = int(item.get("pid") or 0)
+            x, y = int(item.get("x") or 0), int(item.get("y") or 0)
+            w, h = int(item.get("w") or 0), int(item.get("h") or 0)
+        except (TypeError, ValueError):
+            continue
+        if w <= 0 or h <= 0:
+            continue
+        cls = str(item.get("class") or "").strip()
+        title = str(item.get("title") or "").strip() or cls or wid
+        proc = _read_proc_comm(pid) if pid else ""
+        out.append({
+            "window_id": wid,
+            "title": title[:160],
+            "class": cls,
+            "process": proc,
+            "pid": pid,
+            "x": x,
+            "y": y,
+            "w": w,
+            "h": h,
+            "minimized": bool(item.get("minimized")),
+            "fullscreen": bool(item.get("fullscreen")),
+            "active": bool(item.get("active")),
+        })
+    return out
+
+
+def _list_open_windows_kde() -> list[dict]:
+    out = _run(["kdotool", "kwinscript", "--inline", _KDE_LIST_WINDOWS_JS], timeout=2.5)
+    windows = parse_kdotool_window_list(out)
+    if windows:
+        return windows
+    # Fallback for older kdotool or XWayland-only sessions
+    if os.environ.get("DISPLAY"):
+        return _list_open_windows_x11()
+    return []
+
+
+def _list_open_windows_hyprland() -> list[dict]:
+    raw = _run(["hyprctl", "clients", "-j"], timeout=2.0)
+    if not raw:
+        return []
+    try:
+        clients = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    act_raw = _run(["hyprctl", "activewindow", "-j"], timeout=1.0)
+    act_addr = ""
+    if act_raw:
+        try:
+            act_addr = str(json.loads(act_raw).get("address") or "")
+        except json.JSONDecodeError:
+            pass
+    out: list[dict] = []
+    for c in clients if isinstance(clients, list) else []:
+        if not isinstance(c, dict) or not c.get("mapped", True):
+            continue
+        wid = str(c.get("address") or "").strip()
+        at = c.get("at") or [0, 0]
+        size = c.get("size") or [0, 0]
+        try:
+            x, y = int(at[0]), int(at[1])
+            w, h = int(size[0]), int(size[1])
+            pid = int(c.get("pid") or 0)
+        except (TypeError, ValueError, IndexError):
+            continue
+        if not wid or w < 60 or h < 60:
+            continue
+        cls = str(c.get("class") or "").strip()
+        title = str(c.get("title") or "").strip() or cls or wid
+        proc = _read_proc_comm(pid) if pid else ""
+        out.append({
+            "window_id": wid,
+            "title": title[:160],
+            "class": cls,
+            "process": proc,
+            "pid": pid,
+            "x": x,
+            "y": y,
+            "w": w,
+            "h": h,
+            "minimized": bool(c.get("hidden")),
+            "fullscreen": bool(c.get("fullscreen")),
+            "active": bool(act_addr and wid == act_addr),
+        })
+    return out
+
+
+def _collect_sway_windows(node: dict, out: list[dict]) -> None:
+    if not isinstance(node, dict):
+        return
+    is_leaf = not node.get("nodes") and not node.get("floating_nodes")
+    if is_leaf and node.get("type") in ("con", "floating_con") and node.get("id") is not None:
+        rect = node.get("rect") or {}
+        try:
+            x, y = int(rect.get("x") or 0), int(rect.get("y") or 0)
+            w, h = int(rect.get("width") or 0), int(rect.get("height") or 0)
+            pid = int(node.get("pid") or 0)
+        except (TypeError, ValueError):
+            w = h = 0
+            x = y = pid = 0
+        if w >= 60 and h >= 60:
+            cls = str(node.get("app_id") or (node.get("window_properties") or {}).get("class") or "").strip()
+            title = str(node.get("name") or "").strip() or cls or str(node["id"])
+            proc = _read_proc_comm(pid) if pid else ""
+            if cls or proc or title:
+                out.append({
+                    "window_id": str(node["id"]),
+                    "title": title[:160],
+                    "class": cls,
+                    "process": proc,
+                    "pid": pid,
+                    "x": x,
+                    "y": y,
+                    "w": w,
+                    "h": h,
+                    "minimized": not bool(node.get("visible", True)),
+                    "fullscreen": bool(node.get("fullscreen_mode")),
+                    "active": bool(node.get("focused")),
+                })
+    for child in (node.get("nodes") or []) + (node.get("floating_nodes") or []):
+        _collect_sway_windows(child, out)
+
+
+def _list_open_windows_sway() -> list[dict]:
+    raw = _run(["swaymsg", "-t", "get_tree"], timeout=2.0)
+    if not raw:
+        return []
+    try:
+        tree = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    out: list[dict] = []
+    _collect_sway_windows(tree, out)
+    return out
+
+
+def _list_open_windows_x11() -> list[dict]:
+    out = _run(["wmctrl", "-lpxG"], timeout=2.0)
+    if not out:
+        return []
+    active_hex = ""
+    raw_act = _run(["xdotool", "getactivewindow"]).strip()
+    if raw_act.isdigit():
+        active_hex = f"0x{int(raw_act):08x}"
+    windows: list[dict] = []
+    for line in out.splitlines():
+        # 0x03a00003  0 1234   0    0    1920 1080 steam_app_730.steam_app_730  host Counter-Strike 2
+        parts = line.split(None, 8)
+        if len(parts) < 8:
+            continue
+        wid = parts[0]
+        try:
+            pid = int(parts[2])
+            x, y, w, h = int(parts[3]), int(parts[4]), int(parts[5]), int(parts[6])
+        except ValueError:
+            continue
+        if w < 60 or h < 60:
+            continue
+        cls = parts[7].split(".")[-1]
+        rest = parts[8] if len(parts) > 8 else ""
+        # Strip hostname token before title
+        title = rest.split(None, 1)[1].strip() if " " in rest.strip() else cls
+        proc = _read_proc_comm(pid) if pid else ""
+        windows.append({
+            "window_id": wid,
+            "title": (title or cls or wid)[:160],
+            "class": cls,
+            "process": proc,
+            "pid": pid,
+            "x": x,
+            "y": y,
+            "w": w,
+            "h": h,
+            "minimized": False,
+            "fullscreen": False,
+            "active": bool(active_hex and wid.lower() == active_hex.lower()),
+        })
+    return windows
+
+
+def list_open_windows() -> list[dict]:
+    """List open application/game windows across KDE Plasma 6, Hyprland, Sway, and X11."""
+    adapter = _current_adapter()
+    try:
+        if adapter is _get_active_window_kde:
+            windows = _list_open_windows_kde()
+        elif adapter is _get_active_window_hyprland:
+            windows = _list_open_windows_hyprland()
+        elif adapter is _get_active_window_sway:
+            windows = _list_open_windows_sway()
+        elif adapter is _get_active_window_x11:
+            windows = _list_open_windows_x11()
+        else:
+            windows = []
+    except Exception as exc:
+        log.debug("list_open_windows raised: %s", exc)
+        return []
+
+    mons = _active_monitor_rects()
+    seen: set[str] = set()
+    result: list[dict] = []
+    for win in windows:
+        wid = str(win.get("window_id") or "")
+        if not wid or wid in seen:
+            continue
+        seen.add(wid)
+        mon = _monitor_at((win["x"] + win["w"] // 2, win["y"] + win["h"] // 2), mons) if mons else None
+        win["monitor"] = mon
+        result.append(win)
+    return result
 
 
 def get_active_window() -> Optional[ActiveWindow]:
