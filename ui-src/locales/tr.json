@@ -1211,9 +1211,10 @@
     }
   },
   "sounds": {
-    "label": "Sounds",
-    "classic": "Classic",
-    "futuristic": "Futuristic"
+    "label": "Ses Paketi",
+    "xtra": "Vice-Xtra",
+    "classic": "Klasik",
+    "futuristic": "Fütüristik"
   },
   "audioTray": {
     "title": "Çok Kanallı Ses Mikseri (Audio Tray)",

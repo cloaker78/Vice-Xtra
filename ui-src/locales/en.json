@@ -1212,6 +1212,7 @@
   },
   "sounds": {
     "label": "Sounds",
+    "xtra": "Vice-Xtra",
     "classic": "Classic",
     "futuristic": "Futuristic"
   },

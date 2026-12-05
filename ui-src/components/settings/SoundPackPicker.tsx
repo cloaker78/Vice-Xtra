@@ -2,6 +2,7 @@ import {api} from '../../lib/api';
 import {t} from '../../lib/i18n';
 
 const PACKS = [
+  ['xtra', 'sounds.xtra'],
   ['classic', 'sounds.classic'],
   ['futuristic', 'sounds.futuristic'],
 ] as const;

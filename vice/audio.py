@@ -129,7 +129,7 @@ _SPECS: dict[str, tuple[tuple[float, float], ...]] = {
 # named after the sounds. A sound a pack does not have uses one it does
 # (_PACK_STANDINS), then the classic tone.
 CLASSIC = "classic"
-SOUND_PACKS = (CLASSIC, "futuristic")
+SOUND_PACKS = (CLASSIC, "futuristic", "xtra")
 # Marking a highlight is the same moment as saving a clip (#300).
 _PACK_STANDINS = {"highlight": "clip"}
 
