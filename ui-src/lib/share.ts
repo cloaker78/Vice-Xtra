@@ -19,14 +19,18 @@ export async function copyShareLink(
   shareProvider?: string,
 ): Promise<void> {
   const provider = shareProvider || clip.share_provider || 'catbox';
-  if (provider === 'catbox') {
+  if (provider === 'catbox' || provider === 'pomf') {
     let url =
       clip.catbox_url ||
-      (clip.share_url && clip.share_url.includes('catbox.moe/') ? clip.share_url : '');
+      (clip.share_url &&
+      (clip.share_url.includes('catbox.moe/') || clip.share_url.includes('pomf2.lain.la/'))
+        ? clip.share_url
+        : '');
+    let host = url.includes('pomf') ? 'pomf' : 'catbox';
     if (!url) {
       notify({
         kind: 'info',
-        title: t('catbox.uploading'),
+        title: provider === 'pomf' ? t('catbox.uploadingPomf') : t('catbox.uploading'),
         detail: t('catbox.uploadingDetail'),
         tone: 'neutral',
         holdMs: 12000,
@@ -37,6 +41,7 @@ export async function copyShareLink(
           throw new Error(res.error || t('catbox.uploadFailed'));
         }
         url = res.share_url;
+        host = res.host || (url.includes('pomf') ? 'pomf' : 'catbox');
       } catch (err) {
         notify({
           kind: 'error',
@@ -54,10 +59,13 @@ export async function copyShareLink(
     }
     notify({
       kind: 'info',
-      title: t('catbox.copied'),
-      detail: t('catbox.copiedDetail'),
+      title: host === 'pomf' ? t('catbox.copiedPomf') : t('catbox.copied'),
+      detail:
+        host === 'pomf' && provider === 'catbox'
+          ? t('catbox.copiedPomfFallbackDetail')
+          : t('catbox.copiedDetail'),
       tone: 'accent',
-      holdMs: 3500,
+      holdMs: 4500,
     });
     return;
   }

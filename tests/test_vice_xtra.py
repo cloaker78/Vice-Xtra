@@ -1094,6 +1094,65 @@ class CachyOsIntegrationTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_ascii_upload_filename_mullvad_exclude_and_github_commit_updater(self) -> None:
+        from vice import updates
+        from vice.config import Config
+        from vice.share import ShareServer
+
+        # Non-ASCII filename sanitization for PHP multipart endpoints
+        self.assertEqual(
+            ShareServer._ascii_upload_filename(Path("Sayori-görünce-mix.mp4")),
+            "Sayori-gorunce-mix.mp4",
+        )
+        self.assertEqual(
+            ShareServer._ascii_upload_filename(Path("Vice_Clip_17.mkv"), ext_override=".mp4"),
+            "Vice_Clip_17.mp4",
+        )
+
+        # GitHub auto-updater points at cloaker78/Vice-Xtra and detects new commits on main
+        self.assertIn("cloaker78/Vice-Xtra", updates.RELEASES_URL)
+        self.assertIn("cloaker78/Vice-Xtra", updates.COMMITS_URL)
+        cache = {
+            "kind": "commit",
+            "commit": "abcdef1234567890abcdef1234567890abcdef12",
+            "version": "2.10.0+abcdef1",
+            "url": "https://github.com/cloaker78/Vice-Xtra/commit/abcdef1",
+            "notes": ["Add catbox.moe upload"],
+        }
+        self.assertIsNone(updates.available(cache, installed_commit="abcdef1234567890abcdef1234567890abcdef12"))
+        found = updates.available(cache, installed_commit="1111111111111111111111111111111111111111")
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found["version"], "2.10.0+abcdef1")
+        self.assertTrue(found["can_auto_install"])
+
+        # mullvad-exclude path sends upload over real network and parses HTTP 200 URL
+        async def _run_mullvad() -> str:
+            with tempfile.TemporaryDirectory() as td:
+                clip = Path(td) / "Sayori-görünce-mix.mp4"
+                clip.write_bytes(b"\x00" * 128)
+                srv = ShareServer(Config())
+
+                class _Proc:
+                    returncode = 0
+                    async def communicate(self):
+                        return (b"https://files.catbox.moe/abc123.mp4\n200", b"")
+
+                captured_cmd: list[str] = []
+
+                async def _fake_exec(*cmd, **kwargs):
+                    captured_cmd.extend(str(c) for c in cmd)
+                    return _Proc()
+
+                with mock.patch("vice.share.shutil.which", side_effect=lambda x: f"/usr/bin/{x}" if x in ("mullvad-exclude", "curl") else None), \
+                     mock.patch("vice.share.asyncio.create_subprocess_exec", side_effect=_fake_exec):
+                    url = await srv.upload_to_catbox(clip)
+                self.assertEqual(captured_cmd[0], "/usr/bin/mullvad-exclude")
+                self.assertIn("filename=Sayori-gorunce-mix.mp4", " ".join(captured_cmd))
+                return url
+
+        self.assertEqual(asyncio.run(_run_mullvad()), "https://files.catbox.moe/abc123.mp4")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -99,9 +99,9 @@ export const api = {
   /** Replaces the clip's share link; the old one stops working. */
   newShareLink: (slug: string) =>
     post<{ok?: boolean; share_url: string}>(`/api/clips/${enc(slug)}/share-link`),
-  /** Upload (or fetch cached) direct catbox.moe link for Discord embeds. */
+  /** Upload (or fetch cached) direct catbox.moe / pomf.lain.la link for Discord embeds. */
   uploadToCatbox: (slug: string, force = false) =>
-    post<{ok?: boolean; share_url?: string; cached?: boolean; error?: string}>(
+    post<{ok?: boolean; share_url?: string; cached?: boolean; host?: string; error?: string}>(
       `/api/clips/${enc(slug)}/catbox`,
       {force},
     ),
@@ -294,4 +294,6 @@ export const api = {
     post<{ok: boolean; deleted: string[]; freed_bytes: number; remaining_bytes: number}>('/api/storage/cleanup'),
 
   checkUpdate: () => post<unknown>('/api/update/check'),
+  installUpdate: () =>
+    post<{ok?: boolean; commit?: string; restarting?: boolean; error?: string}>('/api/update/install'),
 };

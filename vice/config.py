@@ -792,7 +792,7 @@ def normalize_extended(cfg: Config) -> None:
     sh = getattr(cfg, "sharing", None)
     if isinstance(sh, SharingConfig):
         prov = str(getattr(sh, "share_provider", "catbox") or "catbox").strip().lower()
-        sh.share_provider = prov if prov in {"catbox", "cloudflare", "local"} else "catbox"
+        sh.share_provider = prov if prov in {"catbox", "pomf", "cloudflare", "local"} else "catbox"
         sh.catbox_userhash = str(getattr(sh, "catbox_userhash", "") or "").strip()[:64]
         sh.catbox_auto_upload = bool(getattr(sh, "catbox_auto_upload", False))
 

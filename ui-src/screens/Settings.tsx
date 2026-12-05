@@ -1364,13 +1364,14 @@ export function Settings() {
               onChange={shareProvider => update({shareProvider})}
               options={[
                 ['catbox', t('catbox.providerCatbox')],
+                ['pomf', t('catbox.providerPomf')],
                 ['cloudflare', t('catbox.providerCloudflare')],
                 ['local', t('catbox.providerLocal')],
               ]}
             />
           </Row>
 
-          {draft.shareProvider === 'catbox' ? (
+          {draft.shareProvider === 'catbox' || draft.shareProvider === 'pomf' ? (
             <>
               <Row label={t('catbox.autoUpload')} help={t('catbox.autoUploadHelp')}>
                 <Toggle
@@ -1379,16 +1380,18 @@ export function Settings() {
                   onChange={catboxAutoUpload => update({catboxAutoUpload})}
                 />
               </Row>
-              <Row label={t('catbox.userhash')} help={t('catbox.userhashHelp')}>
-                <TextField
-                  label={t('catbox.userhash')}
-                  mono
-                  wide
-                  value={draft.catboxUserhash}
-                  placeholder={t('catbox.userhashPlaceholder')}
-                  onChange={catboxUserhash => update({catboxUserhash})}
-                />
-              </Row>
+              {draft.shareProvider === 'catbox' ? (
+                <Row label={t('catbox.userhash')} help={t('catbox.userhashHelp')}>
+                  <TextField
+                    label={t('catbox.userhash')}
+                    mono
+                    wide
+                    value={draft.catboxUserhash}
+                    placeholder={t('catbox.userhashPlaceholder')}
+                    onChange={catboxUserhash => update({catboxUserhash})}
+                  />
+                </Row>
+              ) : null}
             </>
           ) : null}
 
@@ -1872,27 +1875,46 @@ export function Settings() {
           </Row>
 
           <Row label={t('settings.checkNow')} help={t('settings.checkNowHelp')}>
-            <button
-              type="button"
-              className="btn btn-quiet btn-sm"
-              disabled={checkingUpdate}
-              onClick={() => {
-                setCheckingUpdate(true);
-                void api
-                  .checkUpdate()
-                  .then(result => {
-                    const info = result as {update?: {version?: string} | null};
-                    say(
-                      info?.update?.version
-                        ? t('settings.updateAvailable', {version: info.update.version})
-                        : t('settings.upToDate'),
-                    );
-                  })
-                  .catch(err => fail(t('settings.errCheckUpdate'), err))
-                  .finally(() => setCheckingUpdate(false));
-              }}>
-              {checkingUpdate ? t('settings.checking') : t('settings.checkNow')}
-            </button>
+            <div style={{display: 'flex', gap: '8px', flexWrap: 'wrap'}}>
+              <button
+                type="button"
+                className="btn btn-quiet btn-sm"
+                disabled={checkingUpdate}
+                onClick={() => {
+                  setCheckingUpdate(true);
+                  void api
+                    .checkUpdate()
+                    .then(result => {
+                      const info = result as {update?: {version?: string} | null};
+                      say(
+                        info?.update?.version
+                          ? t('settings.updateAvailable', {version: info.update.version})
+                          : t('settings.upToDate'),
+                      );
+                    })
+                    .catch(err => fail(t('settings.errCheckUpdate'), err))
+                    .finally(() => setCheckingUpdate(false));
+                }}>
+                {checkingUpdate ? t('settings.checking') : t('settings.checkNow')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={checkingUpdate}
+                onClick={() => {
+                  setCheckingUpdate(true);
+                  void api
+                    .installUpdate()
+                    .then(res => {
+                      if (!res.ok) throw new Error(res.error || t('update.installFailed'));
+                      say(t('update.installed'), res.restarting ? t('update.restarting') : undefined);
+                    })
+                    .catch(err => fail(t('update.installFailed'), err))
+                    .finally(() => setCheckingUpdate(false));
+                }}>
+                {t('update.installNow')}
+              </button>
+            </div>
           </Row>
         </Card>
       </div>

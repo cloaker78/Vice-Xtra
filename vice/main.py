@@ -307,6 +307,7 @@ class ViceDaemon:
             self.share = ShareServer(self.cfg)
             self.share.trigger_clip_cb = self._handle_clip_hotkey
             self.share.check_update_cb = lambda: self.run_update_check(force=True)
+            self.share.install_update_cb = self.run_update_install
             self.share.get_status_cb   = self._get_status
             self.share.apply_config_cb = self._apply_live_config
             self.share.key_overlay_move_cb = self.key_overlay.set_moving
@@ -2413,17 +2414,19 @@ class ViceDaemon:
         if _installed_via_nix():
             return {"method": "nix", "command": "nix flake update vice && sudo nixos-rebuild switch"}
         if _using_install_script_venv():
-            return {"method": "script", "command": "cd Vice && git pull && ./install.sh"}
+            return {"method": "script", "command": "cd Vice-Xtra && git pull && ./cachyos-setup.sh"}
         return {"method": "unknown", "command": ""}
 
     async def run_update_check(self, force: bool = False) -> Optional[dict]:
-        """Ask GitHub whether there is a newer release. Silent about
-        everything: no network, a rate limit or a malformed reply all just
-        leave the last known answer in place."""
+        """Ask GitHub (cloaker78/Vice-Xtra) for a newer release or commit on `main`.
+        Silent about network/rate-limit errors."""
         cache = updates.UpdateCache()
         stored = cache.load()
         if force or cache.stale():
             fetched = await asyncio.to_thread(updates.fetch_latest, stored.get("etag"))
+            if not fetched:
+                commit_etag = stored.get("etag") if stored.get("kind") == "commit" else None
+                fetched = await asyncio.to_thread(updates.fetch_latest_commit, commit_etag)
             if fetched:
                 stored = dict(fetched, checked_at=time.time())
             else:
@@ -2438,14 +2441,30 @@ class ViceDaemon:
             await self.share.broadcast(dict(found, type="update_available"))
         return found
 
+    async def run_update_install(self) -> dict:
+        """Install the latest Vice-Xtra commit from GitHub and restart the daemon."""
+        result = await asyncio.to_thread(updates.install_github_update)
+        if not result.get("ok"):
+            return result
+        if self.share:
+            await self.share.broadcast({"type": "daemon_upgrading", "version": result.get("commit") or "latest"})
+        if await asyncio.to_thread(systemd_unit_loaded):
+            asyncio.create_task(self._restart_via_systemd())
+            result["restarting"] = True
+        else:
+            result["restarting"] = False
+        return result
+
     async def _update_check_soon(self) -> None:
-        # Well clear of startup: the window, the recorder and the first clip
-        # scan all matter more than this.
+        # Check shortly after startup, then periodically while running.
         await asyncio.sleep(20)
-        try:
-            await self.run_update_check()
-        except Exception as exc:
-            log.debug("Update check failed: %s", exc)
+        while True:
+            try:
+                if self.cfg.updates.check_on_start:
+                    await self.run_update_check()
+            except Exception as exc:
+                log.debug("Update check failed: %s", exc)
+            await asyncio.sleep(updates.CHECK_INTERVAL)
 
     async def _shutdown(self, server) -> None:
         click.echo("\n[Vice] Shutting down…")

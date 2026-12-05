@@ -27,6 +27,7 @@ export function UpdateNotice({
   const {state, notify} = useStore();
   const update = state.update;
   const [auto, setAuto] = useState(false);
+  const [installing, setInstalling] = useState(false);
   const [manualCopy, setManualCopy] = useState<string | null>(null);
 
   useEffect(() => {
@@ -81,6 +82,39 @@ export function UpdateNotice({
     }
   };
 
+  const installNow = async () => {
+    if (installing) return;
+    setInstalling(true);
+    notify({
+      kind: 'info',
+      title: t('update.installing'),
+      tone: 'neutral',
+      holdMs: 15000,
+    });
+    try {
+      const res = await api.installUpdate();
+      if (!res.ok) throw new Error(res.error || t('update.installFailed'));
+      notify({
+        kind: 'info',
+        title: t('update.installed'),
+        detail: res.restarting ? t('update.restarting') : undefined,
+        tone: 'accent',
+        holdMs: 6000,
+      });
+      close();
+    } catch (err) {
+      notify({
+        kind: 'error',
+        title: t('update.installFailed'),
+        detail: (err as Error).message,
+        tone: 'error',
+        holdMs: 8000,
+      });
+    } finally {
+      setInstalling(false);
+    }
+  };
+
   return (
     <>
       <Modal
@@ -89,7 +123,7 @@ export function UpdateNotice({
         onClose={close}
         footer={
           <>
-            <button type="button" className="btn btn-quiet" onClick={dismiss}>
+            <button type="button" className="btn btn-quiet" onClick={dismiss} disabled={installing}>
               {t('update.later')}
             </button>
             <button
@@ -99,10 +133,17 @@ export function UpdateNotice({
               {t('update.releaseNotes')}
             </button>
             {command ? (
-              <button type="button" className="btn" onClick={() => void copyCommand()}>
+              <button type="button" className="btn btn-quiet" onClick={() => void copyCommand()}>
                 {t('update.copyCommand')}
               </button>
             ) : null}
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={installing}
+              onClick={() => void installNow()}>
+              {installing ? t('update.installing') : t('update.installNow')}
+            </button>
           </>
         }>
         <p>

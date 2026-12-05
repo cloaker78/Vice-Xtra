@@ -136,6 +136,14 @@ ln -sf "$VENV_DIR/bin/vice" "$BIN_DIR/vice"
 ln -sf "$VENV_DIR/bin/vice-app" "$BIN_DIR/vice-app"
 ok "Linked $BIN_DIR/vice and $BIN_DIR/vice-app"
 
+# Record installed git commit & repo directory so the built-in GitHub auto-updater
+# tracks updates on cloaker78/Vice-Xtra accurately.
+mkdir -p "$HOME/.local/share/vice"
+printf '%s\n' "$REPO_DIR" > "$HOME/.local/share/vice/repo_dir.txt"
+if command -v git &>/dev/null && [[ -d "$REPO_DIR/.git" ]]; then
+    git -C "$REPO_DIR" rev-parse HEAD > "$HOME/.local/share/vice/installed_commit.txt" 2>/dev/null || true
+fi
+
 # 4. Input permissions (udev rule + input group) for global Wayland hotkeys & PTT
 if [[ -f "$REPO_DIR/packaging/vice.rules" ]]; then
     info "Installing udev input rule for global hotkeys..."

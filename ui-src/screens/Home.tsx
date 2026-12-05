@@ -63,7 +63,7 @@ export function Home() {
   const captureAudio = config?.recording?.capture_audio !== false;
   const captureMic = Boolean(config?.recording?.capture_microphone);
   const shareProvider = String(config?.sharing?.share_provider || 'catbox');
-  const isCatbox = shareProvider === 'catbox';
+  const isCatbox = shareProvider === 'catbox' || shareProvider === 'pomf';
   const catboxAuto = Boolean(config?.sharing?.catbox_auto_upload);
   const tunnelOn = Boolean(config?.sharing?.cloudflare_tunnel);
   const gameCapture = Boolean(config?.recording?.window_capture);
@@ -285,7 +285,7 @@ export function Home() {
         <LinkIcon />
       </span>
       <span className="tile-text">
-        <b>catbox.moe</b>
+        <b>{shareProvider === 'pomf' ? 'pomf.lain.la' : 'catbox.moe'}</b>
         <span className="tile-mono">{t('catbox.homeReadoutDetail')}</span>
       </span>
     </button>

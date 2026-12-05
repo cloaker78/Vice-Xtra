@@ -1297,6 +1297,7 @@ class ShareServer:
         self.trigger_clip_cb: Optional[Callable[[], Coroutine]] = None
         # Injected so the Settings "Check now" button can skip the daily wait.
         self.check_update_cb: Optional[Callable[[], Coroutine]] = None
+        self.install_update_cb: Optional[Callable[[], Coroutine]] = None
         # Injected so /api/status can report live state
         self.get_status_cb: Optional[Callable[[], dict]] = None
         # Injected so config changes can be applied without restart when possible.
@@ -1415,6 +1416,7 @@ class ShareServer:
         r.add_post("/api/config",              self._api_set_config)
         r.add_get("/api/status",               self._api_status)
         r.add_post("/api/update/check",         self._api_check_update)
+        r.add_post("/api/update/install",       self._api_install_update)
         r.add_post("/api/trigger",             self._api_trigger)
         r.add_post("/api/quit",                self._api_quit)
         r.add_post("/api/sounds/preview",      self._api_preview_sound)
@@ -1664,7 +1666,7 @@ class ShareServer:
         }))
         asyncio.create_task(self._broadcast_clip(slug, path))
         if (
-            getattr(self.cfg.sharing, "share_provider", "catbox") == "catbox"
+            getattr(self.cfg.sharing, "share_provider", "catbox") in ("catbox", "pomf")
             and getattr(self.cfg.sharing, "catbox_auto_upload", False)
         ):
             asyncio.create_task(self._auto_upload_catbox(slug))
@@ -1730,7 +1732,7 @@ class ShareServer:
         return self.clip_meta.get_catbox_url(slug, self._clip_file_sig(path))
 
     def share_url(self, slug: str) -> str:
-        if getattr(self.cfg.sharing, "share_provider", "catbox") == "catbox":
+        if getattr(self.cfg.sharing, "share_provider", "catbox") in ("catbox", "pomf"):
             cached = self._cached_catbox_url(slug)
             if cached:
                 return cached
@@ -2586,6 +2588,86 @@ class ShareServer:
         _save_app_state(state)
         return web.json_response({"ok": True})
 
+    @staticmethod
+    def _ascii_upload_filename(path: Path, ext_override: Optional[str] = None) -> str:
+        """Sanitize clip filename to plain ASCII so PHP upload endpoints (catbox/pomf)
+        never reject RFC 5987 UTF-8 Content-Disposition headers."""
+        import unicodedata
+        ext = ext_override or path.suffix.lower() or ".mp4"
+        if not ext.startswith("."):
+            ext = "." + ext
+        raw = unicodedata.normalize("NFKD", path.stem).encode("ascii", "ignore").decode("ascii")
+        clean = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("._-") or "vice_clip"
+        return f"{clean[:80]}{ext}"
+
+    @staticmethod
+    async def _prepare_embed_mp4(path: Path) -> tuple[Path, Optional[Path]]:
+        """Fast stream-copy remux `.mkv` -> temp `.mp4` so Discord embeds it inline.
+
+        Returns ``(upload_path, temp_file_to_delete_or_none)``.
+        """
+        if path.suffix.lower() != ".mkv":
+            return path, None
+        import tempfile as _tf
+        fd, tmp_name = _tf.mkstemp(prefix="vice_upload_", suffix=".mp4")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-i", str(path),
+                "-map", "0:v:0", "-map", "0:a:0?",
+                "-c", "copy", "-movflags", "+faststart",
+                "-y", str(tmp_path),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await asyncio.wait_for(proc.communicate(), timeout=60)
+            if proc.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
+                return tmp_path, tmp_path
+        except Exception as exc:
+            log.debug("Fast MKV->MP4 remux for upload skipped: %s", exc)
+        tmp_path.unlink(missing_ok=True)
+        return path, None
+
+    async def upload_to_pomf(
+        self,
+        path: Path,
+        *,
+        api_url: str = "https://pomf.lain.la/upload.php",
+    ) -> str:
+        """Upload *path* to pomf.lain.la (up to 1 GB, direct Discord embed, VPN-friendly)."""
+        max_bytes = 1024 * 1024 * 1024
+        size = path.stat().st_size
+        if size <= 0:
+            raise RuntimeError("Clip file is empty")
+        if size > max_bytes:
+            raise RuntimeError(f"Clip is {size / (1024 * 1024):.1f} MB — pomf.lain.la limit is 1024 MB.")
+        upload_name = self._ascii_upload_filename(path)
+        ctype = "video/x-matroska" if path.suffix.lower() == ".mkv" else "video/mp4"
+        timeout = aiohttp.ClientTimeout(total=300, connect=20, sock_read=120)
+        headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Vice-Xtra"}
+        with open(path, "rb") as fh:
+            form = aiohttp.FormData()
+            form.add_field("files[]", fh, filename=upload_name, content_type=ctype)
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                async with session.post(api_url, data=form) as resp:
+                    text = (await resp.text()).strip()
+                    if resp.status != 200:
+                        raise RuntimeError(f"pomf.lain.la HTTP {resp.status}: {text[:200]}")
+                    try:
+                        data = json.loads(text)
+                    except json.JSONDecodeError as exc:
+                        raise RuntimeError(f"pomf.lain.la returned invalid JSON: {text[:200]}") from exc
+                    files = data.get("files") if isinstance(data, dict) else None
+                    if not data.get("success") or not files or not isinstance(files, list):
+                        desc = data.get("description") if isinstance(data, dict) else text[:200]
+                        raise RuntimeError(f"pomf.lain.la upload error: {desc}")
+                    url = str(files[0].get("url") or "").strip()
+                    if not (url.startswith("https://") or url.startswith("http://")):
+                        raise RuntimeError(f"pomf.lain.la returned unexpected URL: {url}")
+                    return url
+
     async def upload_to_catbox(
         self,
         path: Path,
@@ -2593,7 +2675,12 @@ class ShareServer:
         userhash: str = "",
         api_url: str = "https://catbox.moe/user/api.php",
     ) -> str:
-        """Upload *path* to catbox.moe (up to 200 MB) and return the direct embed URL."""
+        """Upload *path* to catbox.moe (up to 200 MB) and return the direct embed URL.
+
+        Automatically sanitizes non-ASCII filenames, fast-remuxes MKV -> MP4 for
+        Discord inline playback, and falls back to pomf.lain.la if catbox.moe
+        rejects a VPN/proxy IP with HTTP 412 (Invalid uploader).
+        """
         max_bytes = 200 * 1024 * 1024
         try:
             size = path.stat().st_size
@@ -2604,27 +2691,82 @@ class ShareServer:
         if size > max_bytes:
             mb = size / (1024 * 1024)
             raise RuntimeError(
-                f"Clip is {mb:.1f} MB — catbox.moe limit is 200 MB. Trim it first or use Discord copy."
+                f"Clip is {mb:.1f} MB — catbox.moe limit is 200 MB. Trim it first or switch provider to pomf.lain.la."
             )
 
-        ctype = "video/x-matroska" if path.suffix.lower() == ".mkv" else "video/mp4"
-        timeout = aiohttp.ClientTimeout(total=300, connect=20, sock_read=120)
-        headers = {"User-Agent": "Vice-Xtra/catbox-uploader"}
+        upload_path, temp_mp4 = await self._prepare_embed_mp4(path)
+        try:
+            upload_name = self._ascii_upload_filename(path, ext_override=upload_path.suffix)
+            ctype = "video/x-matroska" if upload_path.suffix.lower() == ".mkv" else "video/mp4"
 
-        with open(path, "rb") as fh:
-            form = aiohttp.FormData()
-            form.add_field("reqtype", "fileupload")
-            if userhash.strip():
-                form.add_field("userhash", userhash.strip())
-            form.add_field("fileToUpload", fh, filename=path.name, content_type=ctype)
-            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-                async with session.post(api_url, data=form) as resp:
-                    text = (await resp.text()).strip()
-                    if resp.status != 200:
-                        raise RuntimeError(f"catbox.moe HTTP {resp.status}: {text[:200]}")
-                    if not (text.startswith("https://") or text.startswith("http://")):
+            # When Mullvad VPN is installed, use its official `mullvad-exclude`
+            # split-tunnel wrapper so catbox.moe sees the user's real network
+            # instead of a VPN relay IP (which catbox rejects with HTTP 412).
+            mullvad_exclude = shutil.which("mullvad-exclude")
+            curl_bin = shutil.which("curl")
+            if mullvad_exclude and curl_bin:
+                cmd = [
+                    mullvad_exclude, curl_bin,
+                    "-sS", "--max-time", "300",
+                    "-w", "\n%{http_code}",
+                    "-F", "reqtype=fileupload",
+                ]
+                if userhash.strip():
+                    cmd += ["-F", f"userhash={userhash.strip()}"]
+                # Quote/escape ';' or ',' in path for curl -F safely by passing safe file spec
+                cmd += [
+                    "-F", f"fileToUpload=@{upload_path};filename={upload_name};type={ctype}",
+                    api_url,
+                ]
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=310)
+                    out_text = stdout_b.decode(errors="replace").strip()
+                    lines = out_text.rsplit("\n", 1)
+                    body_text = lines[0].strip() if len(lines) == 2 else out_text
+                    status_code = int(lines[1].strip()) if len(lines) == 2 and lines[1].strip().isdigit() else 0
+                    if proc.returncode == 0 and status_code == 200 and (
+                        body_text.startswith("https://") or body_text.startswith("http://")
+                    ):
+                        return body_text
+                    log.warning(
+                        "mullvad-exclude catbox upload returned rc=%s status=%s body=%s err=%s; retrying standard path",
+                        proc.returncode, status_code, body_text[:120], stderr_b.decode(errors="replace").strip()[:120],
+                    )
+                except Exception as exc:
+                    log.warning("mullvad-exclude catbox upload failed (%s); falling back to standard HTTP", exc)
+
+            timeout = aiohttp.ClientTimeout(total=300, connect=20, sock_read=120)
+            headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)"}
+
+            with open(upload_path, "rb") as fh:
+                form = aiohttp.FormData()
+                form.add_field("reqtype", "fileupload")
+                if userhash.strip():
+                    form.add_field("userhash", userhash.strip())
+                form.add_field("fileToUpload", fh, filename=upload_name, content_type=ctype)
+                async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                    async with session.post(api_url, data=form) as resp:
+                        text = (await resp.text()).strip()
+                        if resp.status == 200 and (text.startswith("https://") or text.startswith("http://")):
+                            return text
+                        if resp.status == 412 or "invalid uploader" in text.lower():
+                            log.warning(
+                                "catbox.moe rejected this IP (HTTP %d: %s — common on VPNs); "
+                                "falling back to pomf.lain.la",
+                                resp.status, text[:120],
+                            )
+                            return await self.upload_to_pomf(upload_path)
+                        if resp.status != 200:
+                            raise RuntimeError(f"catbox.moe HTTP {resp.status}: {text[:200]}")
                         raise RuntimeError(f"catbox.moe returned unexpected response: {text[:200]}")
-                    return text
+        finally:
+            if temp_mp4 is not None:
+                temp_mp4.unlink(missing_ok=True)
 
     async def _ensure_catbox_url(self, slug: str, *, force: bool = False) -> tuple[str, bool]:
         path = self._clips.get(slug)
@@ -2641,13 +2783,22 @@ class ShareServer:
             url = await inflight
             return url, False
 
+        provider = str(getattr(self.cfg.sharing, "share_provider", "catbox") or "catbox").strip().lower()
         userhash = str(getattr(self.cfg.sharing, "catbox_userhash", "") or "").strip()
 
         async def _do_upload() -> str:
-            url = await self.upload_to_catbox(path, userhash=userhash)
+            if provider == "pomf":
+                upload_path, temp_mp4 = await self._prepare_embed_mp4(path)
+                try:
+                    url = await self.upload_to_pomf(upload_path)
+                finally:
+                    if temp_mp4 is not None:
+                        temp_mp4.unlink(missing_ok=True)
+            else:
+                url = await self.upload_to_catbox(path, userhash=userhash)
             self.clip_meta.set_catbox_url(slug, url, sig)
             await self._broadcast_share_links()
-            log.info("Uploaded %s to catbox.moe: %s", path.name, url)
+            log.info("Uploaded %s for sharing: %s", path.name, url)
             return url
 
         task = asyncio.create_task(_do_upload())
@@ -2679,7 +2830,8 @@ class ShareServer:
             pass
         try:
             url, cached = await self._ensure_catbox_url(slug, force=force)
-            return web.json_response({"ok": True, "share_url": url, "cached": cached})
+            host = "pomf" if "pomf" in url else "catbox"
+            return web.json_response({"ok": True, "share_url": url, "cached": cached, "host": host})
         except FileNotFoundError:
             raise web.HTTPNotFound()
         except Exception as exc:
@@ -3627,6 +3779,20 @@ class ShareServer:
             log.debug("Manual update check failed: %s", exc)
             found = None
         return web.json_response({"ok": True, "update": found})
+
+    async def _api_install_update(self, _: web.Request) -> web.Response:
+        """Download and install the latest Vice-Xtra update from GitHub, then restart."""
+        if not self.install_update_cb:
+            return web.json_response(
+                {"ok": False, "error": "Auto-update installer is unavailable."},
+                status=409,
+            )
+        try:
+            result = await self.install_update_cb()
+            return web.json_response(result, status=200 if result.get("ok") else 500)
+        except Exception as exc:
+            log.error("Auto-update install failed: %s", exc)
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
 
     async def _api_preview_sound(self, req: web.Request) -> web.Response:
         """Play a sound from a pack, so one can be chosen by ear (#300)."""

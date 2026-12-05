@@ -73,10 +73,14 @@ export function ShareModal({
   const shown = clip ?? last.current;
   if (!shown) return null;
 
-  const isCatbox = (shown.share_provider || 'catbox') === 'catbox';
+  const provider = shown.share_provider || 'catbox';
+  const isCatbox = provider === 'catbox' || provider === 'pomf';
   const catboxLink =
     shown.catbox_url ||
-    (shown.share_url && shown.share_url.includes('catbox.moe/') ? shown.share_url : '');
+    (shown.share_url &&
+    (shown.share_url.includes('catbox.moe/') || shown.share_url.includes('pomf2.lain.la/'))
+      ? shown.share_url
+      : '');
   const link = isCatbox ? catboxLink : shown.share_url;
 
   const onDragStart = (e: React.DragEvent) => {
