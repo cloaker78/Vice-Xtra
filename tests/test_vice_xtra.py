@@ -200,7 +200,13 @@ class AudioIsolationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(captured), 1)
             cmd = captured[0]
             self.assertIn("--client-name=Vice-SFX", cmd)
+            self.assertIn("--property=application.name=Vice-SFX", cmd)
+            self.assertNotIn("--property=media.role=event", cmd)
             self.assertIn("--device=alsa_output.pci-0000_00_1f.3.analog-stereo", cmd)
+
+            pw_cmd = audio._player_cmd("/usr/bin/pw-play", Path("/tmp/test.wav"))
+            self.assertIn("--props=application.name=Vice-SFX", pw_cmd)
+            self.assertNotIn("--media-role=Notification", pw_cmd)
         finally:
             audio.set_sfx_playback_device(None)
 

@@ -250,12 +250,15 @@ def _player_cmd(player: str, wav_path: Path, device: Optional[str] = None) -> li
     if "ffplay" in base:
         return [player, "-nodisp", "-autoexit", "-loglevel", "quiet", str(wav_path)]
     if base == "paplay":
+        # Avoid media.role=event / Notification: PipeWire maps that to the
+        # desktop's Notification Sounds channel (which users often mute in KDE
+        # Plasma), silently swallowing clip cues. Keeping application.name as
+        # Vice-SFX is all GSR needs for app-inverse:Vice-SFX exclusion.
         cmd = [
             player,
             f"--client-name={VICE_SFX_CLIENT_NAME}",
             "--stream-name=vice-sfx",
             f"--property=application.name={VICE_SFX_CLIENT_NAME}",
-            "--property=media.role=event",
         ]
         if target:
             cmd += [f"--device={target}"]
@@ -264,7 +267,6 @@ def _player_cmd(player: str, wav_path: Path, device: Optional[str] = None) -> li
     if base == "pw-play":
         cmd = [
             player,
-            "--media-role=Notification",
             f"--props=application.name={VICE_SFX_CLIENT_NAME}",
         ]
         if target:
