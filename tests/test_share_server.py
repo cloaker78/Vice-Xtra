@@ -2220,7 +2220,7 @@ class ShareServerConfigApiTests(unittest.IsolatedAsyncioTestCase):
         # Only the UI reads it. A tunnel change is the control: that one does.
         for patch, expected in (
             ({"sharing": {"share_discord_file": True}}, False),
-            ({"sharing": {"cloudflare_tunnel": False}}, True),
+            ({"sharing": {"cloudflare_tunnel": True}}, True),
         ):
             server = ShareServer(Config())
             with mock.patch("vice.config.load", return_value=Config()):

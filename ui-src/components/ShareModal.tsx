@@ -73,7 +73,11 @@ export function ShareModal({
   const shown = clip ?? last.current;
   if (!shown) return null;
 
-  const link = shown.share_url;
+  const isCatbox = (shown.share_provider || 'catbox') === 'catbox';
+  const catboxLink =
+    shown.catbox_url ||
+    (shown.share_url && shown.share_url.includes('catbox.moe/') ? shown.share_url : '');
+  const link = isCatbox ? catboxLink : shown.share_url;
 
   const onDragStart = (e: React.DragEvent) => {
     if (!copy) {
@@ -118,6 +122,13 @@ export function ShareModal({
               title={t('viewer.shareCopyHint')}
               onClick={() => onCopyLink(shown)}>
               {link}
+            </button>
+          ) : isCatbox ? (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => onCopyLink(shown)}>
+              {t('catbox.uploadAndCopy')}
             </button>
           ) : (
             <p className="share-nolink">{t('viewer.shareNoLink')}</p>

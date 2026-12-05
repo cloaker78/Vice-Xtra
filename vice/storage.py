@@ -57,7 +57,35 @@ class ClipMetadataStore:
             "tags": list(entry.get("tags") or []),
             "notes": str(entry.get("notes") or ""),
             "audio_mix": dict(entry.get("audio_mix") or {}),
+            "catbox_url": str(entry.get("catbox_url") or ""),
+            "catbox_sig": str(entry.get("catbox_sig") or ""),
         }
+
+    def get_catbox_url(self, slug: str, sig: str = "") -> Optional[str]:
+        entry = self._data.get(slug) or {}
+        url = str(entry.get("catbox_url") or "").strip()
+        if not url:
+            return None
+        if sig and str(entry.get("catbox_sig") or "") != sig:
+            return None
+        return url
+
+    def set_catbox_url(self, slug: str, url: str, sig: str) -> None:
+        entry = dict(self._data.get(slug) or {})
+        entry["catbox_url"] = str(url).strip()
+        entry["catbox_sig"] = str(sig)
+        self._data[slug] = entry
+        self._save()
+
+    def clear_catbox_url(self, slug: str) -> None:
+        entry = self._data.get(slug)
+        if not entry or ("catbox_url" not in entry and "catbox_sig" not in entry):
+            return
+        entry = dict(entry)
+        entry.pop("catbox_url", None)
+        entry.pop("catbox_sig", None)
+        self._data[slug] = entry
+        self._save()
 
     def is_favorite(self, slug: str) -> bool:
         return bool((self._data.get(slug) or {}).get("favorite", False))

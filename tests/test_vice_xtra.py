@@ -1003,6 +1003,97 @@ class CachyOsIntegrationTests(unittest.TestCase):
             self.assertIsNotNone(err)
             self.assertIn(GSR_PORTAL_CANCELED_ERROR, (err or "").lower())
 
+    def test_catbox_upload_caching_and_game_folder_organization(self) -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+        from vice import active_window
+        from vice.config import Config, OutputConfig, SharingConfig
+        from vice.share import ShareServer
+
+        # 1. Proton / Wine .exe + window title + STEAM_COMPAT_DATA_PATH detection
+        env_bytes = b"HOME=/home/arda\0STEAM_COMPAT_DATA_PATH=/home/arda/.local/share/Steam/steamapps/compatdata/1144200\0"
+        self.assertEqual(active_window._extract_steam_app_id_from_environ(env_bytes), "1144200")
+        self.assertEqual(
+            active_window.clean_game_window_title("Ready Or Not (64-bit, DX12)™"),
+            "Ready Or Not",
+        )
+        self.assertIsNone(active_window.clean_game_window_title("Discord Phoenix"))
+        with mock.patch(
+            "vice.active_window.read_host_proc",
+            return_value=b"Z:\\games\\Bodycam\\Bodycam\\Binaries\\Win64\\Bodycam-Win64-Shipping.exe\0",
+        ):
+            self.assertEqual(active_window.read_wine_exe_name(4242), "Bodycam")
+
+        # 2. Catbox upload endpoint, cache reuse, force re-upload, and game subfolder organization
+        async def _run() -> None:
+            from vice.playlists import PlaylistStore
+            from vice.storage import ClipMetadataStore
+            with tempfile.TemporaryDirectory() as td:
+                out_dir = Path(td)
+                clip = out_dir / "Vice_Clip_1_Ready-or-Not.mp4"
+                clip.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 512)
+                cfg = Config(
+                    output=OutputConfig(
+                        directory=str(out_dir),
+                        organize_by_game_folders=True,
+                        auto_playlist_by_game=True,
+                    ),
+                    sharing=SharingConfig(
+                        port=0,
+                        share_provider="catbox",
+                        cloudflare_tunnel=False,
+                    ),
+                )
+                with mock.patch("vice.share.CLIP_GAMES_PATH", out_dir / "clip_games.json"), \
+                     mock.patch("vice.share.SHARE_TOKENS_PATH", out_dir / "tokens.json"):
+                    srv = ShareServer(cfg)
+                    srv.clip_meta = ClipMetadataStore(out_dir / "clip_meta.json")
+                    srv.playlists = PlaylistStore(out_dir / "playlists.json")
+                    srv._clips["Vice_Clip_1_Ready-or-Not"] = clip
+                    srv._clip_games["Vice_Clip_1_Ready-or-Not"] = "Ready or Not"
+
+                    uploads: list[str] = []
+
+                    async def _fake_upload(path: Path, *, userhash: str = "", api_url: str = "") -> str:
+                        uploads.append(path.name)
+                        return f"https://files.catbox.moe/clip{len(uploads)}.mp4"
+
+                    srv.upload_to_catbox = _fake_upload  # type: ignore[method-assign]
+
+                    async with TestClient(TestServer(srv._local_app)) as client:
+                        # First call uploads to catbox.moe
+                        r1 = await client.post("/api/clips/Vice_Clip_1_Ready-or-Not/catbox")
+                        self.assertEqual(r1.status, 200)
+                        d1 = await r1.json()
+                        self.assertTrue(d1["ok"])
+                        self.assertFalse(d1["cached"])
+                        self.assertEqual(d1["share_url"], "https://files.catbox.moe/clip1.mp4")
+                        self.assertEqual(srv.share_url("Vice_Clip_1_Ready-or-Not"), "https://files.catbox.moe/clip1.mp4")
+
+                        # Second call reuses cache without re-uploading
+                        r2 = await client.post("/api/clips/Vice_Clip_1_Ready-or-Not/catbox")
+                        d2 = await r2.json()
+                        self.assertTrue(d2["cached"])
+                        self.assertEqual(d2["share_url"], "https://files.catbox.moe/clip1.mp4")
+                        self.assertEqual(len(uploads), 1)
+
+                        # Force re-upload via /catbox rotates to a new catbox URL
+                        r3 = await client.post("/api/clips/Vice_Clip_1_Ready-or-Not/catbox", json={"force": True})
+                        d3 = await r3.json()
+                        self.assertEqual(d3["share_url"], "https://files.catbox.moe/clip2.mp4")
+                        self.assertEqual(len(uploads), 2)
+
+                        # Organize existing clips moves into per-game subfolder & builds auto-playlist
+                        r4 = await client.post("/api/clips/organize", json={"folders": True})
+                        self.assertEqual(r4.status, 200)
+                        d4 = await r4.json()
+                        self.assertEqual(d4["moved"], 1)
+                        self.assertEqual(d4["categorized"], 1)
+                        expected_path = out_dir / "Ready or Not" / "Vice_Clip_1_Ready-or-Not.mp4"
+                        self.assertTrue(expected_path.exists())
+                        self.assertEqual(srv._clips["Vice_Clip_1_Ready-or-Not"], expected_path)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

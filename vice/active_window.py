@@ -41,38 +41,144 @@ def _read_proc_comm(pid: int) -> str:
     return raw.decode(errors="replace").strip() if raw else ""
 
 
-def read_steam_app_id(pid) -> Optional[str]:
-    """Steam's app id for a running process, read from its environment.
-
-    Several Source games ship the same launcher binary, so the process name
-    cannot tell Team Fortress 2 from Half-Life 2 (#162). Steam sets SteamAppId
-    on every game it launches, which names the game exactly.
-
-    Returns None for anything unusable, so a caller falls back to matching on
-    the process name exactly as before.
-    """
+def _read_proc_ppid(pid: int) -> int:
+    raw = read_host_proc(pid, "stat")
+    if not raw:
+        return 0
     try:
-        pid = int(pid or 0)
-    except (TypeError, ValueError):
-        return None
-    if pid <= 0:
-        return None
-    raw = read_host_proc(pid, "environ")
-    if raw is None:
-        return None
+        text = raw.decode("utf-8", "replace")
+        rparen = text.rfind(")")
+        if rparen < 0:
+            return 0
+        fields = text[rparen + 2:].split()
+        return int(fields[1]) if len(fields) >= 2 else 0
+    except (ValueError, IndexError):
+        return 0
 
+
+def _extract_steam_app_id_from_environ(raw: bytes) -> Optional[str]:
     fallback = None
+    compat_fallback = None
     for entry in raw.split(b"\0"):
         name, sep, value = entry.partition(b"=")
-        if not sep or name not in (b"SteamAppId", b"SteamGameId"):
+        if not sep:
             continue
-        app_id = value.decode("utf-8", "replace").strip()
-        if not app_id.isdigit() or app_id == "0":
+        if name in (b"SteamAppId", b"SteamGameId"):
+            app_id = value.decode("utf-8", "replace").strip()
+            if not app_id.isdigit() or app_id == "0":
+                continue
+            if name == b"SteamAppId":
+                return app_id
+            fallback = fallback or app_id
+        elif name == b"STEAM_COMPAT_DATA_PATH":
+            path_str = value.decode("utf-8", "replace").strip()
+            m = re.search(r"/compatdata/(\d+)(?:/|$)", path_str)
+            if m and m.group(1) != "0":
+                compat_fallback = compat_fallback or m.group(1)
+    return fallback or compat_fallback
+
+
+def read_steam_app_id(pid) -> Optional[str]:
+    """Steam's app id for a running process (or its Proton/reaper ancestors)."""
+    try:
+        cur = int(pid or 0)
+    except (TypeError, ValueError):
+        return None
+    seen: set[int] = set()
+    for _ in range(5):
+        if cur <= 1 or cur in seen:
+            break
+        seen.add(cur)
+        raw = read_host_proc(cur, "environ")
+        if raw is not None:
+            found = _extract_steam_app_id_from_environ(raw)
+            if found:
+                return found
+        cur = _read_proc_ppid(cur)
+    return None
+
+
+_IGNORED_WINE_EXES = frozenset({
+    "explorer", "services", "winedevice", "plugplay", "svchost", "rpcss",
+    "conhost", "start", "cmd", "tabtip", "wineboot", "winecfg", "rundll32",
+    "msiexec", "regedit", "taskmgr", "crashreportclient", "unrealcefsubprocess",
+    "easyanticheat_eos", "battleye", "beservice", "steam", "steamwebhelper",
+    "vortex", "modorganizer", "launcher", "bootstrapper", "updater", "setup",
+})
+
+_NON_GAME_TITLES = frozenset({
+    "vice", "discord", "discord phoenix", "sunbird", "steam", "friends list",
+    "brave", "firefox", "chromium", "google chrome", "vivaldi", "zen",
+    "konsole", "kitty", "alacritty", "wezterm", "dolphin", "kate", "kwrite",
+    "system settings", "settings", "youtube music", "spotify", "obs",
+    "obs studio", "antigravity", "visual studio code", "code", "plasma",
+    "desktop", "krunner", "spectacle", "pavucontrol",
+})
+
+
+def _humanize_exe_stem(stem: str) -> Optional[str]:
+    s = re.sub(
+        r"(?i)(?:[-_]?win(?:64|32)|[-_]?shipping|[-_]?dx1[12]|[-_]?vulkan|[-_]?steam|[-_]?x64|[-_]?x86_64|[-_]?retail|[-_]?client|[-_]?game)+$",
+        "",
+        stem,
+    )
+    s = s.strip(" -_.")
+    if not s or s.lower() in _IGNORED_WINE_EXES or len(s) < 2:
+        return None
+    s = re.sub(r"[_-]+", " ", s)
+    s = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", s)
+    s = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", s)
+    s = " ".join(s.split())
+    return s[:64] if len(s) >= 2 else None
+
+
+def read_wine_exe_name(pid) -> Optional[str]:
+    """Extract a clean game name from a Wine/Proton process's Windows .exe cmdline."""
+    try:
+        cur = int(pid or 0)
+    except (TypeError, ValueError):
+        return None
+    if cur <= 1:
+        return None
+    raw = read_host_proc(cur, "cmdline")
+    if not raw:
+        return None
+    parts = [p.decode("utf-8", "replace").strip() for p in raw.split(b"\0") if p]
+    for part in parts:
+        norm = part.replace("\\", "/")
+        if not norm.lower().endswith(".exe"):
             continue
-        if name == b"SteamAppId":
-            return app_id
-        fallback = fallback or app_id
-    return fallback
+        stem = norm.rsplit("/", 1)[-1][:-4]
+        if stem.lower() in _IGNORED_WINE_EXES:
+            continue
+        m_ue = re.search(r"/([^/]+)/[^/]+/Binaries/Win(?:64|32)/[^/]+\.exe$", norm, re.IGNORECASE)
+        if m_ue:
+            folder = m_ue.group(1).strip()
+            if folder and folder.lower() not in {"common", "games", "drive_c", "program files", "program files (x86)"}:
+                return folder[:64]
+        human = _humanize_exe_stem(stem)
+        if human:
+            return human
+    return None
+
+
+def clean_game_window_title(title: str) -> Optional[str]:
+    """Normalize a game window's title for automatic categorization, rejecting desktop apps."""
+    t = " ".join((title or "").replace("™", "").replace("®", "").split()).strip()
+    if not t or len(t) < 2:
+        return None
+    t = re.sub(r"\s*[\(\[]\s*(?:64-?bit|32-?bit|dx1[12]|directx\s*\d+|vulkan|opengl|shipping|win64)[^\)\]]*[\)\]]\s*$", "", t, flags=re.IGNORECASE)
+    t = re.sub(r"\s*[-–—]\s*(?:directx\s*\d+|dx1[12]|vulkan|opengl|64-?bit|shipping)\s*$", "", t, flags=re.IGNORECASE)
+    t = t.strip(" -–—:")
+    if not t or len(t) < 2:
+        return None
+    low = t.lower()
+    if low in _NON_GAME_TITLES:
+        return None
+    for blocked in (" - brave", " - mozilla firefox", " - google chrome", " - discord", " - visual studio code", " - kate", " — dolphin", " — konsole"):
+        if low.endswith(blocked):
+            return None
+    return t[:64]
 
 
 def _run(cmd: list[str], timeout: float = 1.0) -> str:
@@ -203,9 +309,11 @@ def _get_active_window_kde() -> Optional[ActiveWindow]:
     if wid:
         pid_text = _run(["kdotool", "getwindowpid", wid]).strip()
         cls = _run(["kdotool", "getwindowclassname", wid]).strip()
+        title = _run(["kdotool", "getwindowname", wid]).strip()
     else:
         pid_text = _run(["kdotool", "getactivewindow", "getwindowpid"]).strip()
         cls = _run(["kdotool", "getactivewindow", "getwindowclassname"]).strip()
+        title = _run(["kdotool", "getactivewindow", "getwindowname"]).strip()
     try:
         pid = int(pid_text) if pid_text else 0
     except ValueError:
@@ -219,6 +327,8 @@ def _get_active_window_kde() -> Optional[ActiveWindow]:
     res: ActiveWindow = {"process": proc, "class": cls, "pid": pid}
     if wid:
         res["window_id"] = wid
+    if title:
+        res["title"] = title
     return res
 
 

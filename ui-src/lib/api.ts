@@ -99,6 +99,18 @@ export const api = {
   /** Replaces the clip's share link; the old one stops working. */
   newShareLink: (slug: string) =>
     post<{ok?: boolean; share_url: string}>(`/api/clips/${enc(slug)}/share-link`),
+  /** Upload (or fetch cached) direct catbox.moe link for Discord embeds. */
+  uploadToCatbox: (slug: string, force = false) =>
+    post<{ok?: boolean; share_url?: string; cached?: boolean; error?: string}>(
+      `/api/clips/${enc(slug)}/catbox`,
+      {force},
+    ),
+  /** Organize existing clips into per-game subfolders & auto-playlists. */
+  organizeClips: (folders?: boolean) =>
+    post<{ok: boolean; moved: number; categorized: number; folders: boolean}>(
+      '/api/clips/organize',
+      folders === undefined ? {} : {folders},
+    ),
   /**
    * Build (or reuse) a Discord-sized copy of the clip and return where it is.
    * Slow the first time: it transcodes.

@@ -245,6 +245,10 @@ class OutputConfig:
     # Auto-file each clip into a per-game playlist when a known game is focused.
     # Independent of filename tagging; uses the same detection.
     auto_playlist_by_game: bool = True
+    # Move/save clips into per-game subfolders (e.g. ~/Videos/Vice/Ready or Not/).
+    organize_by_game_folders: bool = False
+    # Also auto-detect Proton/Wine/Steam/fullscreen games not in games.json.
+    auto_detect_unknown_games: bool = True
     # Override the Vice_Clip_N[_Game] clip filename. Supports $n, $date, $time
     # and $game; empty keeps the default naming. Session recordings are
     # unaffected. e.g. "clip_$date_$time" -> clip_2026-07-19_1600.mp4
@@ -257,8 +261,17 @@ class SharingConfig:
     port: int = 8765
     # Port for the public share-only server. Defaults to sharing.port + 1.
     public_port: Optional[int] = None
-    # Expose via a Cloudflare quick tunnel (requires the cloudflared binary).
-    cloudflare_tunnel: bool = True
+    # Sharing backend: "catbox" (catbox.moe direct Discord embed, up to 200 MB),
+    # "cloudflare" (self-hosted Cloudflare quick tunnel), or "local" (LAN only).
+    share_provider: str = "catbox"
+    # Optional catbox.moe userhash (empty = anonymous upload).
+    catbox_userhash: str = ""
+    # Automatically upload newly saved clips to catbox.moe in the background.
+    catbox_auto_upload: bool = False
+    # Expose via a Cloudflare quick tunnel (requires the cloudflared binary,
+    # used when share_provider == "cloudflare"). Off by default now that
+    # catbox.moe is the default share provider.
+    cloudflare_tunnel: bool = False
     # Override the public base URL shown in share links (e.g. if behind reverse proxy).
     base_url: Optional[str] = None
     # Accent color for share-page embeds (Discord sidebar strip etc.).
@@ -770,6 +783,18 @@ def normalize_extended(cfg: Config) -> None:
         if wc.shape not in {"rect", "rounded", "circle"}:
             wc.shape = "rounded"
         wc.mirror = bool(wc.mirror)
+
+    out = getattr(cfg, "output", None)
+    if isinstance(out, OutputConfig):
+        out.organize_by_game_folders = bool(getattr(out, "organize_by_game_folders", False))
+        out.auto_detect_unknown_games = bool(getattr(out, "auto_detect_unknown_games", True))
+
+    sh = getattr(cfg, "sharing", None)
+    if isinstance(sh, SharingConfig):
+        prov = str(getattr(sh, "share_provider", "catbox") or "catbox").strip().lower()
+        sh.share_provider = prov if prov in {"catbox", "cloudflare", "local"} else "catbox"
+        sh.catbox_userhash = str(getattr(sh, "catbox_userhash", "") or "").strip()[:64]
+        sh.catbox_auto_upload = bool(getattr(sh, "catbox_auto_upload", False))
 
 
 def clamp_recording_limits(cfg: Config) -> None:

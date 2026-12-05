@@ -62,6 +62,9 @@ export function Home() {
   const clipDuration = (config?.recording?.clip_duration as number | undefined) ?? 20;
   const captureAudio = config?.recording?.capture_audio !== false;
   const captureMic = Boolean(config?.recording?.capture_microphone);
+  const shareProvider = String(config?.sharing?.share_provider || 'catbox');
+  const isCatbox = shareProvider === 'catbox';
+  const catboxAuto = Boolean(config?.sharing?.catbox_auto_upload);
   const tunnelOn = Boolean(config?.sharing?.cloudflare_tunnel);
   const gameCapture = Boolean(config?.recording?.window_capture);
   const gameCaptureBlock = gameCaptureBlocked(status);
@@ -226,7 +229,29 @@ export function Home() {
       </span>
     </button>
   );
-  const linkTile = (
+  const linkTile = isCatbox ? (
+    <Tile
+      label={t('catbox.homeTile')}
+      detail={catboxAuto ? t('catbox.autoShort') : t('catbox.onDemandShort')}
+      on={true}
+      busy={busy === 'tunnel'}
+      icon={<GlobeIcon />}
+      onToggle={() =>
+        void toggle(
+          'tunnel',
+          {sharing: {share_provider: 'catbox', catbox_auto_upload: !catboxAuto}},
+          () =>
+            notify({
+              kind: 'info',
+              title: !catboxAuto ? t('catbox.autoOnToast') : t('catbox.autoOffToast'),
+              tone: 'accent',
+              holdMs: 3500,
+            }),
+          t('home.errPublicLink'),
+        )
+      }
+    />
+  ) : (
     <Tile
       label={t('home.publicLink')}
       detail={tunnelOn ? (tunnelUrl ? t('home.active') : t('home.starting')) : t('home.off')}
@@ -250,7 +275,21 @@ export function Home() {
     />
   );
   // The address, not a second copy of the switch beside it.
-  const readoutTile = (
+  const readoutTile = isCatbox ? (
+    <button
+      type="button"
+      className="tile tile-readout"
+      onClick={() => dispatch({type: 'setView', view: 'settings'})}
+      aria-label={t('catbox.homeReadoutTitle')}>
+      <span className="tile-badge" aria-hidden="true">
+        <LinkIcon />
+      </span>
+      <span className="tile-text">
+        <b>catbox.moe</b>
+        <span className="tile-mono">{t('catbox.homeReadoutDetail')}</span>
+      </span>
+    </button>
+  ) : (
     <button
       type="button"
       className="tile tile-readout"

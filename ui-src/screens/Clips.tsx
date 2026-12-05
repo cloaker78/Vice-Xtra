@@ -31,6 +31,7 @@ export function Clips() {
   const [playlistMenu, setPlaylistMenu] = useState<{x: number; y: number} | null>(null);
   const [filterMode, setFilterMode] = useState<'all' | 'favorites' | 'multitrack' | 'sessions'>('all');
   const [sortMode, setSortMode] = useState<'newest' | 'oldest' | 'longest' | 'largest' | 'views'>('newest');
+  const [groupByGame, setGroupByGame] = useState(false);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedSlugs, setSelectedSlugs] = useState<string[]>([]);
   const [batchBusy, setBatchBusy] = useState(false);
@@ -47,6 +48,23 @@ export function Clips() {
     else if (sortMode === 'views') sorted.sort((a, b) => (b.views ?? 0) - (a.views ?? 0));
     return sorted;
   }, [visibleClips, filterMode, sortMode]);
+
+  const groupedByGame = useMemo(() => {
+    if (!groupByGame || playlist) return null;
+    const map = new Map<string, typeof displayedClips>();
+    for (const clip of displayedClips) {
+      const label = (clip.game || '').trim() || t('gameOrg.uncategorized');
+      const bucket = map.get(label);
+      if (bucket) bucket.push(clip);
+      else map.set(label, [clip]);
+    }
+    const uncat = t('gameOrg.uncategorized');
+    return Array.from(map.entries()).sort(([a], [b]) => {
+      if (a === uncat && b !== uncat) return 1;
+      if (b === uncat && a !== uncat) return -1;
+      return a.localeCompare(b);
+    });
+  }, [displayedClips, groupByGame, playlist]);
 
   const toggleSlug = (slug: string) => {
     setSelectedSlugs(prev => (prev.includes(slug) ? prev.filter(s => s !== slug) : [...prev, slug]));
@@ -168,6 +186,15 @@ export function Clips() {
             ))}
           </div>
           <div className="clips-sort-row">
+            {!playlist ? (
+              <button
+                type="button"
+                className="clips-pill"
+                data-active={groupByGame ? 'true' : 'false'}
+                onClick={() => setGroupByGame(v => !v)}>
+                {t('gameOrg.groupByGame')}
+              </button>
+            ) : null}
             <select
               aria-label={t('clips.sortLabel')}
               value={sortMode}
@@ -239,20 +266,44 @@ export function Clips() {
       ) : null}
 
       {count > 0 ? (
-        <div className="clip-grid">
-          {displayedClips.map(clip => (
-            <ClipCard
-              key={clip.slug}
-              clip={clip}
-              draggable={!selectMode}
-              selectable={selectMode}
-              selected={selectedSlugs.includes(clip.slug)}
-              onToggleSelect={toggleSlug}
-              isNew={recentNew.includes(clip.slug)}
-              actions={actions}
-            />
-          ))}
-        </div>
+        groupedByGame ? (
+          groupedByGame.map(([gameName, groupClips]) => (
+            <section key={gameName} className="clips-game-group">
+              <h2 className="clips-section">
+                {gameName} <span className="mono">({groupClips.length})</span>
+              </h2>
+              <div className="clip-grid">
+                {groupClips.map(clip => (
+                  <ClipCard
+                    key={clip.slug}
+                    clip={clip}
+                    draggable={!selectMode}
+                    selectable={selectMode}
+                    selected={selectedSlugs.includes(clip.slug)}
+                    onToggleSelect={toggleSlug}
+                    isNew={recentNew.includes(clip.slug)}
+                    actions={actions}
+                  />
+                ))}
+              </div>
+            </section>
+          ))
+        ) : (
+          <div className="clip-grid">
+            {displayedClips.map(clip => (
+              <ClipCard
+                key={clip.slug}
+                clip={clip}
+                draggable={!selectMode}
+                selectable={selectMode}
+                selected={selectedSlugs.includes(clip.slug)}
+                onToggleSelect={toggleSlug}
+                isNew={recentNew.includes(clip.slug)}
+                actions={actions}
+              />
+            ))}
+          </div>
+        )
       ) : null}
 
       {images.length > 0 ? (

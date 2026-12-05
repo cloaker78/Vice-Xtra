@@ -30,7 +30,10 @@ export interface Clip {
   unreadable: boolean;
   unreadable_reason: string;
   share_url: string;
+  catbox_url?: string | null;
+  share_provider?: string;
   share_is_public: boolean;
+  folder?: string;
   /** Already carries a content revision, so it can be used as a cache key. */
   video_url: string;
   thumb_url: string;

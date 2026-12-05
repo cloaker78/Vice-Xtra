@@ -82,21 +82,22 @@ export function useClipActions(): {actions: ClipActions; overlays: ReactNode} {
     [notify],
   );
 
+  const shareProvider = String(state.config?.sharing?.share_provider || 'catbox');
   const copyLink = useCallback(
     (clip: Clip) => {
       const currentClip = state.clips.find(candidate => candidate.slug === clip.slug) ?? clip;
-      void copyShareLink(currentClip, notify, setManualCopy);
+      void copyShareLink(currentClip, notify, setManualCopy, shareProvider);
     },
-    [notify, state.clips],
+    [notify, shareProvider, state.clips],
   );
 
   const discordFile = Boolean(state.config?.sharing?.share_discord_file);
   const share = useCallback(
     (clip: Clip) => {
       const currentClip = state.clips.find(candidate => candidate.slug === clip.slug) ?? clip;
-      void shareClip(currentClip, discordFile, notify, setManualCopy);
+      void shareClip(currentClip, discordFile, notify, setManualCopy, shareProvider);
     },
-    [discordFile, notify, state.clips],
+    [discordFile, notify, shareProvider, state.clips],
   );
 
   const reveal = useCallback(

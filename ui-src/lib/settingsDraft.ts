@@ -72,6 +72,8 @@ export interface Draft {
   imageDirectory: string;
   tagWithGame: boolean;
   autoPlaylist: boolean;
+  organizeByGameFolders: boolean;
+  autoDetectUnknownGames: boolean;
   clipNameTemplate: string;
   storageAutoCleanup: boolean;
   storageMaxGb: number;
@@ -79,6 +81,9 @@ export interface Draft {
   storageProtectFavorites: boolean;
 
   port: number;
+  shareProvider: string;
+  catboxUserhash: string;
+  catboxAutoUpload: boolean;
   cloudflareTunnel: boolean;
   shareDiscordFile: boolean;
   discordMaxMb: string;
@@ -241,6 +246,8 @@ export function draftFromConfig(config: Config): Draft {
     imageDirectory: str(o.image_directory, ''),
     tagWithGame: o.tag_clips_with_game !== false,
     autoPlaylist: o.auto_playlist_by_game !== false,
+    organizeByGameFolders: Boolean(o.organize_by_game_folders),
+    autoDetectUnknownGames: o.auto_detect_unknown_games !== false,
     clipNameTemplate: str(o.clip_name_template, ''),
     storageAutoCleanup: Boolean(st.auto_cleanup_enabled),
     storageMaxGb: num(st.max_storage_gb, 50),
@@ -248,7 +255,10 @@ export function draftFromConfig(config: Config): Draft {
     storageProtectFavorites: st.protect_favorites !== false,
 
     port: num(s.port, 8765),
-    cloudflareTunnel: s.cloudflare_tunnel !== false,
+    shareProvider: str(s.share_provider, 'catbox'),
+    catboxUserhash: str(s.catbox_userhash, ''),
+    catboxAutoUpload: Boolean(s.catbox_auto_upload),
+    cloudflareTunnel: Boolean(s.cloudflare_tunnel),
     shareDiscordFile: Boolean(s.share_discord_file),
     discordMaxMb: String(num(s.discord_max_mb, 20)),
     discordWebhookUrl: str(s.discord_webhook_url, ''),
@@ -370,11 +380,16 @@ export function patchFromDraft(draft: Draft): Record<string, Record<string, unkn
       image_directory: draft.imageDirectory,
       tag_clips_with_game: draft.tagWithGame,
       auto_playlist_by_game: draft.autoPlaylist,
+      organize_by_game_folders: draft.organizeByGameFolders,
+      auto_detect_unknown_games: draft.autoDetectUnknownGames,
       clip_name_template: draft.clipNameTemplate.trim(),
     },
     sharing: {
       port: Number(draft.port),
-      cloudflare_tunnel: draft.cloudflareTunnel,
+      share_provider: draft.shareProvider,
+      catbox_userhash: draft.catboxUserhash.trim(),
+      catbox_auto_upload: draft.catboxAutoUpload,
+      cloudflare_tunnel: draft.shareProvider === 'cloudflare' ? draft.cloudflareTunnel : false,
       share_discord_file: draft.shareDiscordFile,
       discord_max_mb: Number(draft.discordMaxMb),
       discord_webhook_url: draft.discordWebhookUrl.trim(),

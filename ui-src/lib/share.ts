@@ -16,7 +16,52 @@ export async function copyShareLink(
   clip: Clip,
   notify: (event: Omit<IslandEvent, 'id'>) => void,
   onManualCopy: (url: string) => void,
+  shareProvider?: string,
 ): Promise<void> {
+  const provider = shareProvider || clip.share_provider || 'catbox';
+  if (provider === 'catbox') {
+    let url =
+      clip.catbox_url ||
+      (clip.share_url && clip.share_url.includes('catbox.moe/') ? clip.share_url : '');
+    if (!url) {
+      notify({
+        kind: 'info',
+        title: t('catbox.uploading'),
+        detail: t('catbox.uploadingDetail'),
+        tone: 'neutral',
+        holdMs: 12000,
+      });
+      try {
+        const res = await api.uploadToCatbox(clip.slug, false);
+        if (!res.ok || !res.share_url) {
+          throw new Error(res.error || t('catbox.uploadFailed'));
+        }
+        url = res.share_url;
+      } catch (err) {
+        notify({
+          kind: 'error',
+          title: t('catbox.uploadFailed'),
+          detail: (err as Error).message,
+          tone: 'error',
+          holdMs: 7000,
+        });
+        return;
+      }
+    }
+    if (!(await copyToClipboard(url))) {
+      onManualCopy(url);
+      return;
+    }
+    notify({
+      kind: 'info',
+      title: t('catbox.copied'),
+      detail: t('catbox.copiedDetail'),
+      tone: 'accent',
+      holdMs: 3500,
+    });
+    return;
+  }
+
   if (!clip.share_url) {
     notify({
       kind: 'error',
@@ -53,9 +98,10 @@ export async function shareClip(
   discordFile: boolean,
   notify: (event: Omit<IslandEvent, 'id'>) => void,
   onManualCopy: (url: string) => void,
+  shareProvider?: string,
 ): Promise<void> {
   if (!discordFile) {
-    await copyShareLink(clip, notify, onManualCopy);
+    await copyShareLink(clip, notify, onManualCopy, shareProvider);
     return;
   }
   notify({kind: 'info', title: t('card.discordPreparing'), tone: 'neutral', holdMs: 2500});

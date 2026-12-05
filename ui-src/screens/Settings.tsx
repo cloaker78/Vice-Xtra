@@ -108,6 +108,8 @@ export function Settings() {
   // Set while the rail is scrolling somewhere, so scroll-spy does not fight it.
   const scrollingTo = useRef<SectionId | null>(null);
 
+  const [organizingClips, setOrganizingClips] = useState(false);
+
   const update = useCallback(
     (patch: Partial<Draft>) => setDraft(prev => (prev ? {...prev, ...patch} : prev)),
     [],
@@ -305,6 +307,7 @@ export function Settings() {
     const patch = patchFromDraft({...draft, bufferDuration: buffer});
     const sharingChanged =
       Number(patch.sharing.port) !== Number(config?.sharing?.port ?? 8765) ||
+      String(patch.sharing.share_provider || 'catbox') !== String(config?.sharing?.share_provider || 'catbox') ||
       Boolean(patch.sharing.cloudflare_tunnel) !== Boolean(config?.sharing?.cloudflare_tunnel !== false);
 
     setSaving(true);
@@ -1213,6 +1216,50 @@ export function Settings() {
           </Row>
 
           <Row
+            label={t('gameOrg.autoDetectGames')}
+            help={t('gameOrg.autoDetectGamesHelp')}>
+            <Toggle
+              label={t('gameOrg.autoDetectGames')}
+              checked={draft.autoDetectUnknownGames}
+              onChange={autoDetectUnknownGames => update({autoDetectUnknownGames})}
+            />
+          </Row>
+
+          <Row
+            label={t('gameOrg.foldersToggle')}
+            help={t('gameOrg.foldersToggleHelp')}>
+            <Toggle
+              label={t('gameOrg.foldersToggle')}
+              checked={draft.organizeByGameFolders}
+              onChange={organizeByGameFolders => update({organizeByGameFolders})}
+            />
+          </Row>
+
+          <Row label={t('gameOrg.organizeNow')} help={t('gameOrg.organizeNowHelp')}>
+            <button
+              type="button"
+              className="btn btn-quiet btn-sm"
+              disabled={organizingClips}
+              onClick={() => {
+                setOrganizingClips(true);
+                void api
+                  .organizeClips(draft.organizeByGameFolders)
+                  .then(res =>
+                    say(
+                      t('gameOrg.organizeDone', {
+                        categorized: res.categorized,
+                        moved: res.moved,
+                      }),
+                    ),
+                  )
+                  .catch(err => fail(t('gameOrg.organizeErr'), err))
+                  .finally(() => setOrganizingClips(false));
+              }}>
+              {organizingClips ? '...' : t('gameOrg.organizeNowBtn')}
+            </button>
+          </Row>
+
+          <Row
             label={t('settings.clipFilename')}
             note={clipNameNote(draft)}
             help={
@@ -1310,15 +1357,52 @@ export function Settings() {
             />
           </Row>
 
-          <Row
-            label={t('settings.publicLink')}
-            help={t('settings.publicLinkHelp')}>
-            <Toggle
-              label={t('settings.publicLink')}
-              checked={draft.cloudflareTunnel}
-              onChange={cloudflareTunnel => update({cloudflareTunnel})}
+          <Row label={t('catbox.providerLabel')} help={t('catbox.providerHelp')}>
+            <Select
+              label={t('catbox.providerLabel')}
+              value={draft.shareProvider}
+              onChange={shareProvider => update({shareProvider})}
+              options={[
+                ['catbox', t('catbox.providerCatbox')],
+                ['cloudflare', t('catbox.providerCloudflare')],
+                ['local', t('catbox.providerLocal')],
+              ]}
             />
           </Row>
+
+          {draft.shareProvider === 'catbox' ? (
+            <>
+              <Row label={t('catbox.autoUpload')} help={t('catbox.autoUploadHelp')}>
+                <Toggle
+                  label={t('catbox.autoUpload')}
+                  checked={draft.catboxAutoUpload}
+                  onChange={catboxAutoUpload => update({catboxAutoUpload})}
+                />
+              </Row>
+              <Row label={t('catbox.userhash')} help={t('catbox.userhashHelp')}>
+                <TextField
+                  label={t('catbox.userhash')}
+                  mono
+                  wide
+                  value={draft.catboxUserhash}
+                  placeholder={t('catbox.userhashPlaceholder')}
+                  onChange={catboxUserhash => update({catboxUserhash})}
+                />
+              </Row>
+            </>
+          ) : null}
+
+          {draft.shareProvider === 'cloudflare' ? (
+            <Row
+              label={t('settings.publicLink')}
+              help={t('settings.publicLinkHelp')}>
+              <Toggle
+                label={t('settings.publicLink')}
+                checked={draft.cloudflareTunnel}
+                onChange={cloudflareTunnel => update({cloudflareTunnel})}
+              />
+            </Row>
+          ) : null}
 
           <Row
             label={t('settings.shareDiscordFile')}

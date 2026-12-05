@@ -1353,5 +1353,43 @@
     "close": "Kapat",
     "loadFailed": "Açık pencereler listelenemedi",
     "applyFailed": "Kayıt hedefi kilitlenemedi"
+  },
+  "catbox": {
+    "homeTile": "Catbox.moe paylaşımı",
+    "autoShort": "Oto-yükleme",
+    "onDemandShort": "Tıklayınca",
+    "autoOnToast": "Yeni klipler otomatik olarak catbox.moe'ye yüklenecek",
+    "autoOffToast": "Klipler bağlantı kopyaladığında catbox.moe'ye yüklenecek",
+    "homeReadoutTitle": "Catbox.moe doğrudan Discord embed bağlantıları",
+    "homeReadoutDetail": "Doğrudan Discord embed · 200 MB'a kadar",
+    "uploading": "catbox.moe'ye yükleniyor…",
+    "uploadingDetail": "Doğrudan Discord embed bağlantısı alınıyor",
+    "copied": "Catbox.moe bağlantısı kopyalandı",
+    "copiedDetail": "Anında video embed için Discord'a yapıştır",
+    "uploadFailed": "Catbox.moe yüklemesi başarısız",
+    "uploadAndCopy": "catbox.moe'ye yükle ve bağlantıyı kopyala",
+    "providerLabel": "Paylaşım bağlantısı sağlayıcısı",
+    "providerHelp": "Catbox.moe klipleri (200 MB'a kadar) bilgisayarın kapalıyken bile Discord'da doğrudan oynatılan kalıcı bağlantılara yükler.",
+    "providerCatbox": "Catbox.moe (Doğrudan Discord embed)",
+    "providerCloudflare": "Cloudflare Tüneli (Yerel sunucu)",
+    "providerLocal": "Sadece yerel ağ",
+    "autoUpload": "Yeni klipleri otomatik catbox.moe'ye yükle",
+    "autoUploadHelp": "Her yeni klibi arka planda yükleyip bağlantıyı anında hazır tutar. Kapalıyken Paylaş'a ilk tıkladığında yüklenir.",
+    "userhash": "Catbox kullanıcı anahtarı (isteğe bağlı)",
+    "userhashHelp": "Anonim yükleme için boş bırak veya yüklemelerini hesabında yönetmek için catbox.moe userhash değerini gir.",
+    "userhashPlaceholder": "İsteğe bağlı catbox.moe userhash"
+  },
+  "gameOrg": {
+    "autoDetectGames": "Çalışan her oyunu otomatik algıla",
+    "autoDetectGamesHelp": "Dahili oyun listesinde olmasa bile Steam, Proton/Wine (.exe) ve tam ekran oyunları otomatik algılar.",
+    "foldersToggle": "Klipleri oyun klasörlerine ayır",
+    "foldersToggleHelp": "Klipleri otomatik olarak Klipler dizininin altındaki oyun klasörlerine kaydeder (örn. ~/Videos/Vice/Ready or Not/).",
+    "organizeNow": "Mevcut klipleri düzenle",
+    "organizeNowHelp": "Daha önce kaydedilmiş klipleri oyun klasörlerine ve otomatik oynatma listelerine ayırır.",
+    "organizeNowBtn": "Şimdi düzenle",
+    "organizeDone": "{categorized} klip kategorize edildi ({moved} klip oyun klasörüne taşındı)",
+    "organizeErr": "Klipler düzenlenemedi",
+    "groupByGame": "Oyuna göre grupla",
+    "uncategorized": "Kategorisiz"
   }
 }

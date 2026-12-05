@@ -1353,5 +1353,43 @@
     "close": "Close",
     "loadFailed": "Could not list open windows",
     "applyFailed": "Could not lock capture target"
+  },
+  "catbox": {
+    "homeTile": "Catbox.moe sharing",
+    "autoShort": "Auto-upload",
+    "onDemandShort": "On click",
+    "autoOnToast": "New clips will auto-upload to catbox.moe",
+    "autoOffToast": "Clips upload to catbox.moe when you copy a link",
+    "homeReadoutTitle": "Catbox.moe direct Discord embeds",
+    "homeReadoutDetail": "Direct Discord embeds · up to 200 MB",
+    "uploading": "Uploading to catbox.moe…",
+    "uploadingDetail": "Getting your direct Discord embed link",
+    "copied": "Catbox.moe link copied",
+    "copiedDetail": "Paste into Discord for instant video embed",
+    "uploadFailed": "Catbox.moe upload failed",
+    "uploadAndCopy": "Upload to catbox.moe & copy link",
+    "providerLabel": "Share link provider",
+    "providerHelp": "Catbox.moe uploads clips (up to 200 MB) to permanent direct URLs that embed right inside Discord even when your PC is off.",
+    "providerCatbox": "Catbox.moe (Direct Discord embed)",
+    "providerCloudflare": "Cloudflare Tunnel (Self-hosted)",
+    "providerLocal": "Local network only",
+    "autoUpload": "Auto-upload new clips to catbox.moe",
+    "autoUploadHelp": "Upload every saved clip in the background so its catbox.moe link is ready immediately. When off, clips upload the first time you click Share.",
+    "userhash": "Catbox user hash (optional)",
+    "userhashHelp": "Leave blank for anonymous uploads, or paste your catbox.moe userhash to manage uploads under your account.",
+    "userhashPlaceholder": "Optional catbox.moe userhash"
+  },
+  "gameOrg": {
+    "autoDetectGames": "Auto-detect any running game",
+    "autoDetectGamesHelp": "Detects Steam, Proton/Wine (.exe), and fullscreen games automatically even if they are not in the built-in game database.",
+    "foldersToggle": "Organize clips into game folders",
+    "foldersToggleHelp": "Automatically save clips into per-game subfolders inside your Clips directory (e.g. ~/Videos/Vice/Ready or Not/).",
+    "organizeNow": "Organize existing clips",
+    "organizeNowHelp": "Sort already-saved clips into their game folders and auto-playlists right now.",
+    "organizeNowBtn": "Organize now",
+    "organizeDone": "Organized {categorized} clip(s) ({moved} moved into game folders)",
+    "organizeErr": "Could not organize clips",
+    "groupByGame": "Group by game",
+    "uncategorized": "Uncategorized"
   }
 }

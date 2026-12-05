@@ -1314,6 +1314,7 @@ class ShareServer:
         self.get_autoclip_status_cb: Optional[Callable[[], dict]] = None
         self.list_windows_cb: Optional[Callable[[], dict]] = None
         self.set_capture_target_cb: Optional[Callable[[dict], Coroutine]] = None
+        self._catbox_inflight: dict[str, asyncio.Task[str]] = {}
 
         self._setup_local_routes()
         self._setup_public_routes()
@@ -1352,6 +1353,8 @@ class ShareServer:
         r.add_post("/api/clips/{slug}/open",              self._api_open)
         r.add_post("/api/clips/{slug}/copy-file",         self._api_copy_file)
         r.add_post("/api/clips/{slug}/share-link",        self._api_new_share_link)
+        r.add_post("/api/clips/{slug}/catbox",            self._api_catbox_upload)
+        r.add_post("/api/clips/organize",                 self._api_organize_clips)
         r.add_get("/api/clips/{slug}/discord",            self._api_discord_copy)
         r.add_post("/api/clips/{slug}/frame",             self._api_save_frame)
         r.add_get("/api/clips/{slug}/audio/{index}",      self._audio_track)
@@ -1429,13 +1432,86 @@ class ShareServer:
 
     # ── lifecycle ─────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _safe_game_folder_name(game: str) -> str:
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", (game or "").strip())
+        name = " ".join(name.split()).strip(" .")
+        return name[:64]
+
+    @staticmethod
+    def _scan_output_clips(out_dir: Path) -> list[Path]:
+        if not out_dir.exists():
+            return []
+        media: list[Path] = []
+        media.extend(out_dir.glob("*.mp4"))
+        media.extend(out_dir.glob("*.mkv"))
+        try:
+            for child in out_dir.iterdir():
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                media.extend(child.glob("*.mp4"))
+                media.extend(child.glob("*.mkv"))
+        except OSError:
+            pass
+        return media
+
+    @staticmethod
+    def _clip_file_sig(path: Optional[Path]) -> str:
+        if not path:
+            return ""
+        try:
+            st = path.stat()
+            return f"{st.st_size}-{st.st_mtime_ns}"
+        except OSError:
+            return ""
+
+    def _move_clip_to_game_folder(self, path: Path, game: str) -> Path:
+        """Move *path* (and its thumbnail if present) into `<out_dir>/<game>/`."""
+        folder_name = self._safe_game_folder_name(game)
+        if not folder_name:
+            return path
+        out_dir = resolve_path(self.cfg.output.directory)
+        target_dir = out_dir / folder_name
+        if path.parent.resolve() == target_dir.resolve():
+            return path
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            dest = target_dir / path.name
+            if dest.exists():
+                stem, ext = path.stem, path.suffix
+                idx = 2
+                while dest.exists():
+                    dest = target_dir / f"{stem}_{idx}{ext}"
+                    idx += 1
+            old_thumb = _thumb_path(path)
+            path.rename(dest)
+            if old_thumb.exists():
+                new_thumb = _thumb_path(dest)
+                try:
+                    new_thumb.parent.mkdir(parents=True, exist_ok=True)
+                    old_thumb.rename(new_thumb)
+                except OSError:
+                    pass
+            return dest
+        except OSError as exc:
+            log.warning("Could not move %s into game folder %s: %s", path.name, folder_name, exc)
+            return path
+
     async def start(self) -> None:
-        # Pre-populate from output dir
+        # Pre-populate from output dir (both flat clips and 1-level game folders)
         out_dir = resolve_path(self.cfg.output.directory)
         if out_dir.exists():
-            media = list(out_dir.glob("*.mp4")) + list(out_dir.glob("*.mkv"))
+            media = self._scan_output_clips(out_dir)
+            games_dirty = False
             for clip in sorted(media, key=lambda p: p.stat().st_mtime):
-                self._clips[clip.stem] = clip
+                slug = clip.stem
+                self._clips[slug] = clip
+                # Infer game category from subfolder name when organized into game folders.
+                if clip.parent != out_dir and slug not in self._clip_games:
+                    self._clip_games[slug] = clip.parent.name
+                    games_dirty = True
+            if games_dirty:
+                self._save_clip_games()
         self._ensure_share_tokens()
         self.rescan_images()
         # Both indexes in one call. backfill drops membership for anything not
@@ -1490,7 +1566,13 @@ class ShareServer:
                     exc,
                 )
 
-        if self.cfg.sharing.cloudflare_tunnel:
+        if getattr(self.cfg.sharing, "share_provider", "catbox") == "catbox":
+            log.info("Vice share provider: catbox.moe (direct Discord embeds up to 200 MB)")
+
+        if (
+            self.cfg.sharing.cloudflare_tunnel
+            and getattr(self.cfg.sharing, "share_provider", "catbox") != "local"
+        ):
             await self._start_tunnel(public_port)
 
     async def _watch_matugen(self) -> None:
@@ -1556,16 +1638,19 @@ class ShareServer:
 
     def add_clip(self, path: Path, game: Optional[str] = None, *, session: bool = False) -> str:
         """Register a new clip and return its share URL."""
+        if game and getattr(self.cfg.output, "organize_by_game_folders", False):
+            path = self._move_clip_to_game_folder(path, game)
         slug = path.stem
         self._clips[slug] = path
         self._meta.pop(slug, None)
+        self.clip_meta.clear_catbox_url(slug)
         # A fresh recording under a reused clip number must not inherit the
         # old clip's view count, nor its link: anyone still holding the old
         # one would be shown the new recording.
         if self._views.pop(slug, None) is not None:
             _save_views(self._views)
         old_game = self._clip_games.pop(slug, None)
-        if session and game:
+        if game:
             self._clip_games[slug] = game
         if self._clip_games.get(slug) != old_game:
             self._save_clip_games()
@@ -1578,6 +1663,11 @@ class ShareServer:
             "clip": self._clip_json(slug, path, {}),
         }))
         asyncio.create_task(self._broadcast_clip(slug, path))
+        if (
+            getattr(self.cfg.sharing, "share_provider", "catbox") == "catbox"
+            and getattr(self.cfg.sharing, "catbox_auto_upload", False)
+        ):
+            asyncio.create_task(self._auto_upload_catbox(slug))
         return self.share_url(slug)
 
     # ── share tokens ──────────────────────────────────────────────────────────
@@ -1633,7 +1723,17 @@ class ShareServer:
             self._share_slugs.pop(token, None)
             _save_share_tokens(self._share_tokens)
 
+    def _cached_catbox_url(self, slug: str) -> Optional[str]:
+        path = self._clips.get(slug)
+        if not path or not path.exists():
+            return None
+        return self.clip_meta.get_catbox_url(slug, self._clip_file_sig(path))
+
     def share_url(self, slug: str) -> str:
+        if getattr(self.cfg.sharing, "share_provider", "catbox") == "catbox":
+            cached = self._cached_catbox_url(slug)
+            if cached:
+                return cached
         base = self.public_base_url() or self.local_base_url() or ""
         token = self._share_tokens.get(slug) or self._issue_share_token(slug)
         return f"{base}/c/{token}"
@@ -1659,7 +1759,7 @@ class ShareServer:
         return (self._tunnel_url or self._public_bind_url or "").rstrip("/") or None
 
     def public_is_reachable(self) -> bool:
-        """Whether share links work outside the local network. False means we
+        """Whether self-hosted share links work outside the local network. False means we
         fell back to a LAN address because there is no tunnel (#105)."""
         return bool(self.cfg.sharing.base_url or self._tunnel_url)
 
@@ -1784,7 +1884,10 @@ class ShareServer:
             # Keep share links public, but serve media via local relative URLs
             # so the app UI never fetches video through an external tunnel.
             "share_url":  self.share_url(slug),
-            "share_is_public": self.public_is_reachable(),
+            "catbox_url": self._cached_catbox_url(slug),
+            "share_provider": getattr(self.cfg.sharing, "share_provider", "catbox"),
+            "share_is_public": bool(self._cached_catbox_url(slug)) or self.public_is_reachable(),
+            "folder":     path.parent.name if path.parent != resolve_path(self.cfg.output.directory) else "",
             # Cache-bust media URLs by clip file identity: deleted clip numbers
             # get reused (Vice_Clip_5 can name a brand-new file), and a trim
             # rewrites the file under the same slug, without the version the
@@ -2483,12 +2586,160 @@ class ShareServer:
         _save_app_state(state)
         return web.json_response({"ok": True})
 
+    async def upload_to_catbox(
+        self,
+        path: Path,
+        *,
+        userhash: str = "",
+        api_url: str = "https://catbox.moe/user/api.php",
+    ) -> str:
+        """Upload *path* to catbox.moe (up to 200 MB) and return the direct embed URL."""
+        max_bytes = 200 * 1024 * 1024
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            raise RuntimeError(f"Clip file not readable: {exc}") from exc
+        if size <= 0:
+            raise RuntimeError("Clip file is empty")
+        if size > max_bytes:
+            mb = size / (1024 * 1024)
+            raise RuntimeError(
+                f"Clip is {mb:.1f} MB — catbox.moe limit is 200 MB. Trim it first or use Discord copy."
+            )
+
+        ctype = "video/x-matroska" if path.suffix.lower() == ".mkv" else "video/mp4"
+        timeout = aiohttp.ClientTimeout(total=300, connect=20, sock_read=120)
+        headers = {"User-Agent": "Vice-Xtra/catbox-uploader"}
+
+        with open(path, "rb") as fh:
+            form = aiohttp.FormData()
+            form.add_field("reqtype", "fileupload")
+            if userhash.strip():
+                form.add_field("userhash", userhash.strip())
+            form.add_field("fileToUpload", fh, filename=path.name, content_type=ctype)
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                async with session.post(api_url, data=form) as resp:
+                    text = (await resp.text()).strip()
+                    if resp.status != 200:
+                        raise RuntimeError(f"catbox.moe HTTP {resp.status}: {text[:200]}")
+                    if not (text.startswith("https://") or text.startswith("http://")):
+                        raise RuntimeError(f"catbox.moe returned unexpected response: {text[:200]}")
+                    return text
+
+    async def _ensure_catbox_url(self, slug: str, *, force: bool = False) -> tuple[str, bool]:
+        path = self._clips.get(slug)
+        if not path or not path.exists():
+            raise FileNotFoundError(slug)
+        sig = self._clip_file_sig(path)
+        if not force:
+            cached = self.clip_meta.get_catbox_url(slug, sig)
+            if cached:
+                return cached, True
+
+        inflight = self._catbox_inflight.get(slug)
+        if inflight is not None and not inflight.done() and not force:
+            url = await inflight
+            return url, False
+
+        userhash = str(getattr(self.cfg.sharing, "catbox_userhash", "") or "").strip()
+
+        async def _do_upload() -> str:
+            url = await self.upload_to_catbox(path, userhash=userhash)
+            self.clip_meta.set_catbox_url(slug, url, sig)
+            await self._broadcast_share_links()
+            log.info("Uploaded %s to catbox.moe: %s", path.name, url)
+            return url
+
+        task = asyncio.create_task(_do_upload())
+        self._catbox_inflight[slug] = task
+        try:
+            url = await task
+            return url, False
+        finally:
+            if self._catbox_inflight.get(slug) is task:
+                self._catbox_inflight.pop(slug, None)
+
+    async def _auto_upload_catbox(self, slug: str) -> None:
+        try:
+            await self._ensure_catbox_url(slug, force=False)
+        except Exception as exc:
+            log.warning("Background catbox.moe upload failed for %s: %s", slug, exc)
+
+    async def _api_catbox_upload(self, req: web.Request) -> web.Response:
+        slug = req.match_info["slug"]
+        if slug not in self._clips:
+            raise web.HTTPNotFound()
+        force = False
+        try:
+            if req.can_read_body:
+                body = await req.json()
+                if isinstance(body, dict):
+                    force = bool(body.get("force", False))
+        except Exception:
+            pass
+        try:
+            url, cached = await self._ensure_catbox_url(slug, force=force)
+            return web.json_response({"ok": True, "share_url": url, "cached": cached})
+        except FileNotFoundError:
+            raise web.HTTPNotFound()
+        except Exception as exc:
+            log.warning("catbox.moe upload failed for %s: %s", slug, exc)
+            return web.json_response({"ok": False, "error": str(exc)}, status=502)
+
+    async def _api_organize_clips(self, req: web.Request) -> web.Response:
+        """Organize existing clips into per-game subfolders & auto-playlists."""
+        out_dir = resolve_path(self.cfg.output.directory)
+        use_folders = bool(getattr(self.cfg.output, "organize_by_game_folders", False))
+        use_playlists = bool(getattr(self.cfg.output, "auto_playlist_by_game", True))
+        try:
+            if req.can_read_body:
+                body = await req.json()
+                if isinstance(body, dict) and "folders" in body:
+                    use_folders = bool(body["folders"])
+        except Exception:
+            pass
+
+        moved = 0
+        categorized = 0
+        tag_index = build_tag_index(self.cfg.discord.custom_games)
+        for slug, path in list(self._clips.items()):
+            if not path.exists():
+                continue
+            game = self._clip_game(slug)
+            if not game:
+                m = re.match(r"^Vice_(?:Clip|Session)_\d+_(?P<tag>.+)$", slug)
+                if m:
+                    raw_tag = m.group("tag")
+                    game = tag_index.get(raw_tag.lower()) or raw_tag.replace("-", " ")
+            if not game:
+                continue
+            categorized += 1
+            if self._clip_games.get(slug) != game:
+                self._clip_games[slug] = game
+            if use_playlists:
+                self.playlists.record_auto(game, slug)
+            if use_folders and path.parent == out_dir:
+                new_path = self._move_clip_to_game_folder(path, game)
+                if new_path != path:
+                    self._clips[slug] = new_path
+                    moved += 1
+
+        self._save_clip_games()
+        await self._broadcast_playlists()
+        return web.json_response({
+            "ok": True,
+            "moved": moved,
+            "categorized": categorized,
+            "folders": use_folders,
+        })
+
     async def _api_new_share_link(self, req: web.Request) -> web.Response:
         """Give the clip a new share link. The old one stops working, which
         is the point: it is how a link that got around is taken back (#213)."""
         slug = req.match_info["slug"]
         if slug not in self._clips:
             raise web.HTTPNotFound()
+        self.clip_meta.clear_catbox_url(slug)
         self._issue_share_token(slug)
         await self._broadcast_share_links()
         return web.json_response({"ok": True, "share_url": self.share_url(slug)})

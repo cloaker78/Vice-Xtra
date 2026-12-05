@@ -148,16 +148,17 @@ export function PlaybackProvider({children}: {children: ReactNode}) {
     [fail],
   );
 
+  const shareProvider = String(state.config?.sharing?.share_provider || 'catbox');
   const discordFile = Boolean(state.config?.sharing?.share_discord_file);
   const share = useCallback(
-    (clip: Clip) => void runShare(clip, discordFile, notify, setManualCopy),
-    [discordFile, notify],
+    (clip: Clip) => void runShare(clip, discordFile, notify, setManualCopy, shareProvider),
+    [discordFile, notify, shareProvider],
   );
   const shareMenu = useCallback((clip: Clip) => setShareSlug(clip.slug), []);
 
   const copyLink = useCallback(
-    (clip: Clip) => void copyShareLink(clip, notify, setManualCopy),
-    [notify],
+    (clip: Clip) => void copyShareLink(clip, notify, setManualCopy, shareProvider),
+    [notify, shareProvider],
   );
 
   const copyDiscordFile = useCallback(
@@ -170,12 +171,30 @@ export function PlaybackProvider({children}: {children: ReactNode}) {
   );
 
   const newShareLink = useCallback(
-    (clip: Clip) =>
+    (clip: Clip) => {
+      if (shareProvider === 'catbox') {
+        notify({
+          kind: 'info',
+          title: t('catbox.uploading'),
+          detail: t('catbox.uploadingDetail'),
+          tone: 'neutral',
+          holdMs: 12000,
+        });
+        void api
+          .uploadToCatbox(clip.slug, true)
+          .then(res => {
+            if (!res.ok || !res.share_url) throw new Error(res.error || t('catbox.uploadFailed'));
+            say(t('viewer.shareNewLinkDone'), res.share_url);
+          })
+          .catch(fail(t('catbox.uploadFailed')));
+        return;
+      }
       void api
         .newShareLink(clip.slug)
         .then(() => say(t('viewer.shareNewLinkDone'), t('viewer.shareNewLinkDoneDetail')))
-        .catch(fail(t('viewer.errShareNewLink'))),
-    [fail, say],
+        .catch(fail(t('viewer.errShareNewLink')));
+    },
+    [fail, notify, say, shareProvider],
   );
 
   const value = useMemo<Playback>(

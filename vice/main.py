@@ -1974,8 +1974,7 @@ class ViceDaemon:
         """Recognized raw game name, independent of filename/playlist toggles.
 
         Sync (callers run it in a thread; window detection shells out to the
-        compositor). Matches configured, bundled or Steam games, never
-        arbitrary window titles.
+        compositor). Matches configured, bundled, Steam, or Proton/Wine games.
 
         Shared by replays and sessions; callers own their captured identity.
         """
@@ -1985,28 +1984,46 @@ class ViceDaemon:
         scanned = False
         candidates = 0
         try:
-            from .active_window import adapter_name, get_active_window
+            from .active_window import (
+                _read_proc_comm,
+                adapter_name,
+                get_active_window,
+                list_open_windows,
+            )
             adapter = adapter_name()
             win = get_active_window()
             game = self._match_game(win) if win else None
             if game is None:
                 # Focus detection is unreliable on KDE and GNOME under Wayland,
-                # where it goes through XWayland. Discord presence has fallen
-                # back to a visible-window scan since #102; without the same
-                # fallback here, clips on those sessions were never tagged and
-                # never landed in an auto playlist (#152).
+                # where it goes through XWayland. Scan visible windows first.
                 scanned = True
                 hit = self._scan_visible_for_game()
                 candidates = getattr(self, "_last_scan_candidates", 0)
                 if hit:
                     game, win = hit
+            if game is None:
+                # Also scan compositor open windows (includes full KDE titles &
+                # fullscreen state even when alt-tabbed to Vice or Discord).
+                open_wins = list_open_windows()
+                if open_wins:
+                    candidates = max(candidates, len(open_wins))
+                    ordered = sorted(
+                        open_wins,
+                        key=lambda w: (0 if w.get("fullscreen") else 1, 1 if w.get("minimized") else 0),
+                    )
+                    for ow in ordered:
+                        matched = self._match_game(ow)
+                        if matched:
+                            game, win = matched, ow
+                            break
+            if game is None and self._discord_current_game and self._discord_current_pid > 0:
+                # If the user alt-tabbed out of a running game right before pressing F8,
+                # preserve its game identity while the process is still alive.
+                comm = _read_proc_comm(self._discord_current_pid)
+                if comm and comm == self._discord_game_comm:
+                    game = self._discord_current_game
         except Exception:
             log.debug("Game detection for clip tagging failed", exc_info=True)
-        # One line per detection so an unmatched game or a compositor miss is
-        # diagnosable from vice.log. A focused window with no match means the
-        # game is not on the curated list; adapter=none means the session never
-        # gave Vice a way to look, which is a different problem (#176). Local
-        # only, never leaves the machine, and no window title goes in it.
         log.info(
             "Clip game detection: adapter=%s process=%r class=%r matched=%r scanned=%s candidates=%d",
             adapter, (win or {}).get("process"), (win or {}).get("class"),
@@ -2023,10 +2040,15 @@ class ViceDaemon:
         return game
 
     def _match_game(self, win: dict) -> Optional[str]:
-        from .active_window import read_steam_app_id
+        from .active_window import (
+            clean_game_window_title,
+            read_steam_app_id,
+            read_wine_exe_name,
+        )
 
         proc = (win.get("process") or "").lower()
         cls  = (win.get("class") or "").lower()
+        title = str(win.get("title") or "").strip()
         haystacks = [proc, cls]
         # Source games share one launcher binary, so the process name alone
         # tags Half-Life 2 and Left 4 Dead 2 as Team Fortress 2 (#162). The
@@ -2034,11 +2056,14 @@ class ViceDaemon:
         app_id = read_steam_app_id(win.get("pid"))
         if app_id:
             haystacks.append(f"steam_app_{app_id}")
-        haystacks = tuple(haystacks)
+        wine_exe = read_wine_exe_name(win.get("pid"))
+        if wine_exe:
+            haystacks.append(wine_exe.lower())
+        haystacks_t = tuple(haystacks)
         # User custom games first, explicit user intent beats the bundled list.
         custom = [(g.name, g.matches) for g in self.cfg.discord.custom_games]
         bundled = [(g["name"], g.get("matches")) for g in _DEFAULT_GAMES]
-        matched = _best_game_match(custom, haystacks) or _best_game_match(bundled, haystacks)
+        matched = _best_game_match(custom, haystacks_t) or _best_game_match(bundled, haystacks_t)
         if matched:
             return matched
         # Not on either list. The lists stay the source of truth, since tags and
@@ -2048,7 +2073,28 @@ class ViceDaemon:
             from_class = re.match(r"steam_app_(\d+)$", cls)
             app_id = from_class.group(1) if from_class else None
         named = steam_game_name(app_id) if app_id else None
-        return named or _truncated_process_match(custom, proc) or _truncated_process_match(bundled, proc)
+        if named:
+            return named
+        trunc = _truncated_process_match(custom, proc) or _truncated_process_match(bundled, proc)
+        if trunc:
+            return trunc
+        # Auto-detect Proton/Wine/Unreal/Steam/fullscreen games not yet in games.json
+        # (e.g. `process='GameThread' class='steam_proton'`).
+        if getattr(self.cfg.output, "auto_detect_unknown_games", True):
+            looks_like_game = (
+                cls in ("steam_proton", "wine")
+                or cls.startswith(("steam_app_", "gamescope"))
+                or proc in ("gamethread", "wine64-preloader", "wine-preloader", "gamescope")
+                or bool(wine_exe)
+                or bool(win.get("fullscreen"))
+            )
+            if looks_like_game:
+                clean_title = clean_game_window_title(title)
+                if clean_title:
+                    return clean_title
+                if wine_exe:
+                    return wine_exe
+        return None
 
     def _disk_stats(self) -> Optional[dict]:
         """Free space where clips land, for the Home readout.

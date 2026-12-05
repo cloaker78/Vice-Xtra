@@ -189,6 +189,12 @@ cfg.recording.exclude_clip_sounds = True
 cfg.recording.capture_audio = True
 cfg.recording.capture_microphone = True
 cfg.recording.audio_layers = patch["audio_layers"]
+cfg.sharing.share_provider = "catbox"
+cfg.sharing.cloudflare_tunnel = False
+cfg.output.tag_clips_with_game = True
+cfg.output.auto_playlist_by_game = True
+cfg.output.organize_by_game_folders = True
+cfg.output.auto_detect_unknown_games = True
 save(cfg)
 PY
     ok "Created $CONFIG_FILE (Game Audio + Discord/Voice + Microphone isolated; Vice clip SFX excluded)"
